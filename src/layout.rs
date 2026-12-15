@@ -19,13 +19,27 @@ pub struct ViewCfg {
     pub name: String,
     pub cols: usize,
     pub rows: usize,
+    /// PIN que trava a organização (ver pin.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
     #[serde(default)]
     pub items: Vec<Item>,
 }
 
 impl ViewCfg {
     pub fn new(name: String) -> Self {
-        ViewCfg { name, cols: 3, rows: 3, items: Vec::new() }
+        ViewCfg { name, cols: 3, rows: 3, pin: None, items: Vec::new() }
+    }
+
+    /// Visão nova com estas câmeras em sequência, numa grade quase quadrada.
+    pub fn with_cameras<'a>(name: String, cams: impl ExactSizeIterator<Item = &'a str>) -> Self {
+        let n = cams.len().max(1);
+        let cols = (1..MAX_GRID).find(|c| c * c >= n).unwrap_or(MAX_GRID);
+        let mut v = ViewCfg { name, cols, rows: n.div_ceil(cols), pin: None, items: Vec::new() };
+        for c in cams {
+            v.add(c);
+        }
+        v
     }
 
     pub fn find(&self, cam: &str) -> Option<usize> {
@@ -105,6 +119,26 @@ impl ViewCfg {
         let hits = self.hits(x, y, size, &[i]);
         self.items[i] = Item { x, y, size, camera: self.items[i].camera.clone() };
         self.relocate(hits, None);
+    }
+
+    /// Reparte as câmeras pela área (largura x altura), sem buracos evitáveis e com a maior imagem
+    /// possível. Mantém a ordem de leitura e o tamanho das que foram ampliadas.
+    pub fn distribute(&mut self, w: f32, h: f32) {
+        self.items.sort_by_key(|i| (i.y, i.x));
+        let Some(biggest) = self.items.iter().map(|i| i.size).max() else { return };
+        let mut best: Option<(f32, ViewCfg)> = None;
+        for cols in biggest..=MAX_GRID.max(biggest) {
+            let mut v = ViewCfg { cols, rows: biggest, ..self.clone() };
+            v.relocate((0..v.items.len()).collect(), None);
+            // Largura da imagem 16:9 que cabe em cada quadrado.
+            let image = (w / cols as f32).min(h / v.rows as f32 * 16.0 / 9.0);
+            if best.as_ref().is_none_or(|(b, _)| image > b + 0.5) {
+                best = Some((image, v));
+            }
+        }
+        if let Some((_, v)) = best {
+            *self = v;
+        }
     }
 
     /// Muda a grade. Devolve false (sem mexer em nada) se as câmeras não couberem.
@@ -187,6 +221,36 @@ mod tests {
         v.place("nova", 1, 1);
         assert_eq!((pos(&v, "nova"), v.items.len()), ((1, 1), 10));
         check(&v);
+    }
+
+    #[test]
+    fn visao_com_todas_as_cameras() {
+        for (n, grid) in [(0, (1, 1)), (5, (3, 2)), (16, (4, 4)), (100, (8, 13))] {
+            let keys: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let v = ViewCfg::with_cameras("t".into(), keys.iter().map(|k| k.as_str()));
+            assert_eq!(((v.cols, v.rows), v.items.len()), (grid, n));
+            check(&v);
+        }
+    }
+
+    #[test]
+    fn distribuir_fecha_os_buracos() {
+        let mut v = view(4);
+        v.set_grid(6, 6);
+        v.place("3", 5, 5);
+        v.distribute(1600.0, 900.0);
+        assert_eq!((v.cols, v.rows, pos(&v, "0"), pos(&v, "3")), (2, 2, (0, 0), (1, 1)));
+        check(&v);
+        // Uma ampliada continua ampliada: 2x2 + 5 pequenas cabem em 3x3.
+        let mut v = view(6);
+        v.resize("0", 2);
+        v.distribute(1600.0, 900.0);
+        assert_eq!((v.cols, v.rows, v.items.len()), (3, 3, 6));
+        assert_eq!(v.items[v.find("0").unwrap()].size, 2);
+        check(&v);
+        let mut v = view(0);
+        v.distribute(1600.0, 900.0);
+        assert_eq!((v.cols, v.rows), (3, 3));
     }
 
     #[test]

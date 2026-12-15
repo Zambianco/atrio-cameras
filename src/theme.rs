@@ -78,6 +78,9 @@ pub enum Icon {
     Plus,
     Close,
     Bigger,
+    Copy,
+    Lock,
+    Undo,
 }
 
 pub fn icon(p: &egui::Painter, c: Pos2, size: f32, kind: Icon, color: Color32) {
@@ -129,6 +132,18 @@ pub fn icon(p: &egui::Painter, c: Pos2, size: f32, kind: Icon, color: Color32) {
         Icon::Close => {
             line(&[(-6.0, -6.0), (6.0, 6.0)]);
             line(&[(6.0, -6.0), (-6.0, 6.0)]);
+        }
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_two_pos(at(-3.0, -3.0), at(8.0, 8.0)), 1.5 * u, st, StrokeKind::Middle);
+            line(&[(-6.0, 4.0), (-8.0, 4.0), (-8.0, -8.0), (4.0, -8.0), (4.0, -6.0)]);
+        }
+        Icon::Undo => {
+            line(&[(-3.5, -8.0), (-8.0, -3.5), (-3.5, 1.0)]);
+            line(&[(-8.0, -3.5), (3.0, -3.5), (6.5, -2.0), (8.0, 2.0), (6.5, 6.0), (3.0, 7.5), (-3.0, 7.5)]);
+        }
+        Icon::Lock => {
+            p.rect_filled(Rect::from_two_pos(at(-7.0, -1.0), at(7.0, 9.0)), 1.5 * u, color);
+            line(&[(-4.5, -1.0), (-4.5, -5.0), (-2.5, -8.0), (2.5, -8.0), (4.5, -5.0), (4.5, -1.0)]);
         }
         Icon::Bigger => {
             line(&[(-7.0, 7.0), (7.0, -7.0)]);
@@ -182,6 +197,24 @@ pub fn choice(ui: &mut Ui, text: &str, on: bool) -> Response {
     let t = egui::RichText::new(text).color(if on { ON_ACCENT } else { TEXT });
     ui.add(egui::Button::new(t).fill(if on { ACCENT } else { BUTTON }))
 }
+
+/// Aba de visão; a travada por PIN mostra um cadeado.
+pub fn tab(ui: &mut Ui, text: &str, on: bool, locked: bool) -> Response {
+    if !locked {
+        return choice(ui, text, on);
+    }
+    let color = if on { ON_ACCENT } else { TEXT };
+    let g = ui.painter().layout_no_wrap(text.into(), egui::TextStyle::Button.resolve(ui.style()), color);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 24.0 + LOCK_WIDTH, 32.0), Sense::click());
+    let fill = if on { ACCENT } else if r.hovered() { HOVER } else { BUTTON };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    icon(ui.painter(), pos2(rect.left() + 18.0, rect.center().y), 13.0, Icon::Lock, color);
+    ui.painter().galley(pos2(rect.left() + 12.0 + LOCK_WIDTH, rect.center().y - g.size().y / 2.0), g, color);
+    r
+}
+
+/// Quanto o cadeado alarga a aba.
+pub const LOCK_WIDTH: f32 = 18.0;
 
 /// "- N +": devolve o novo valor se mudou.
 pub fn stepper(ui: &mut Ui, label: &str, value: usize, range: std::ops::RangeInclusive<usize>) -> Option<usize> {

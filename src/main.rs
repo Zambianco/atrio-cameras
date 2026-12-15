@@ -6,6 +6,7 @@ mod diag;
 mod isapi;
 mod layout;
 mod live;
+mod pin;
 mod playback;
 #[cfg(feature = "roteiro")]
 mod roteiro;
@@ -49,6 +50,7 @@ struct App {
     tiles: Vec<Tile>,
     zoom: Option<Zoom>,
     edit: Option<live::Edit>,
+    pin: Option<pin::Prompt>,
     page: usize,
     section: Section,
     playback: Playback,
@@ -74,6 +76,7 @@ impl App {
             tiles: vec![],
             zoom: None,
             edit: None,
+            pin: None,
             page: 0,
             section: Section::Live,
             playback: Playback::new(),

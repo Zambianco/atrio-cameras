@@ -4,19 +4,34 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind};
 
-use crate::config::CameraCfg;
-use crate::layout::{ViewCfg, MAX_GRID};
+use crate::config::Config;
+use crate::layout::{Item, ViewCfg, MAX_GRID};
+use crate::pin::{self, Answer, Goal, Prompt};
 use crate::stream::Stream;
 use crate::theme::{self, Icon, PanZoom};
 use crate::{App, Zoom};
 
 /// Modo organizar. Guarda como estava, para o "Cancelar".
 pub struct Edit {
-    backup: (Vec<CameraCfg>, Vec<ViewCfg>, usize),
+    backup: Config,
     drag: Option<Drag>,
     last_flip: Instant,
     confirm_delete: bool,
     msg: String,
+    /// Organização ao abrir, a atual e as anteriores (para o "Desfazer").
+    start: Arrangement,
+    now: Arrangement,
+    undo: Vec<Arrangement>,
+    /// Tamanho da área do mosaico, para o "Distribuir".
+    area: egui::Vec2,
+}
+
+/// Só a posição das câmeras: nome e PIN da visão ficam fora do "Desfazer".
+#[derive(Clone, PartialEq)]
+struct Arrangement {
+    order: Vec<String>,
+    /// Colunas, linhas e câmeras da visão (None em "Todas").
+    grid: Option<(usize, usize, Vec<Item>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,19 +162,83 @@ impl App {
     // ───────────── organizar ─────────────
 
     fn start_edit(&mut self) {
+        let start = self.arrangement();
         self.edit = Some(Edit {
-            backup: (self.cfg.cameras.clone(), self.cfg.views.clone(), self.cfg.view),
+            backup: self.cfg.clone(),
             drag: None,
             last_flip: Instant::now(),
             confirm_delete: false,
             msg: String::new(),
+            now: start.clone(),
+            start,
+            undo: vec![],
+            area: vec2(16.0, 9.0),
         });
     }
 
+    /// PIN da visão aberta, se ela estiver travada. "Todas" nunca tem PIN.
+    fn lock(&self) -> Option<&String> {
+        self.current_view()?.pin.as_ref()
+    }
+
+    fn ask_pin(&mut self, goal: Goal) {
+        self.pin = self.current_view().map(|v| Prompt::new(goal, &v.name));
+    }
+
+    fn pin_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.pin else { return };
+        let goal = p.goal;
+        let new_pin = match p.ui(ctx) {
+            Answer::Stay => return,
+            Answer::Cancel => {
+                self.pin = None;
+                return;
+            }
+            Answer::Typed(text) if goal == Goal::Unlock => {
+                if self.lock().is_none_or(|l| pin::opens(l, &text, &self.cfg.password)) {
+                    self.pin = None;
+                    self.start_edit();
+                } else if let Some(p) = &mut self.pin {
+                    p.wrong();
+                }
+                return;
+            }
+            Answer::Typed(text) => Some(pin::seal(&text)),
+            Answer::Remove => None,
+        };
+        self.pin = None;
+        if let Some(i) = self.cfg.view.checked_sub(1) {
+            self.cfg.views[i].pin = new_pin;
+        }
+    }
+
+    fn free_name(&self, names: impl Iterator<Item = String>) -> String {
+        names.into_iter().find(|n| self.cfg.views.iter().all(|v| v.name != *n)).unwrap_or_default()
+    }
+
     fn new_view(&mut self) {
+        let name = self.free_name((1..).map(|n| format!("Visão {n}")));
+        self.edit_new(ViewCfg::new(name));
+    }
+
+    /// Cópia sem PIN da visão aberta, já pronta para organizar. A original não muda.
+    fn duplicate_view(&mut self) {
+        let view = match self.current_view() {
+            Some(v) => {
+                let copies = (1..).map(|n| if n == 1 { format!("{} (cópia)", v.name) } else { format!("{} (cópia {n})", v.name) });
+                ViewCfg { name: self.free_name(copies), pin: None, ..v.clone() }
+            }
+            None => {
+                let name = self.free_name((1..).map(|n| format!("Visão {n}")));
+                ViewCfg::with_cameras(name, self.cameras.iter().map(|c| c.key.as_str()))
+            }
+        };
+        self.edit_new(view);
+    }
+
+    fn edit_new(&mut self, view: ViewCfg) {
         self.start_edit();
-        let name = (1..).map(|n| format!("Visão {n}")).find(|n| self.cfg.views.iter().all(|v| v.name != *n)).unwrap();
-        self.cfg.views.push(ViewCfg::new(name));
+        self.cfg.views.push(view);
         self.cfg.view = self.cfg.views.len();
         self.page = 0;
     }
@@ -173,14 +252,10 @@ impl App {
                 }
             }
         } else {
-            let (cams, views, view) = e.backup;
-            for (i, c) in cams.iter().enumerate() {
-                if let Some(j) = self.cam_index(&c.key()) {
-                    self.swap_cameras(i, j);
-                }
-            }
-            self.cfg.views = views;
-            self.cfg.view = view;
+            let old = e.backup;
+            self.restore_order(&old.cameras.iter().map(|c| c.key()).collect::<Vec<_>>());
+            self.cfg.views = old.views;
+            self.cfg.view = old.view;
         }
         self.save();
     }
@@ -214,20 +289,136 @@ impl App {
                     ui.colored_label(theme::MUTED, "Arraste uma câmera sobre outra para trocar as duas de lugar.");
                 }
             }
-            if !edit.msg.is_empty() {
-                ui.colored_label(theme::DANGER, &edit.msg);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 done = theme::primary(ui, "Concluir").clicked();
                 cancel = ui.button("Cancelar").clicked();
             });
         });
+        ui.horizontal(|ui| self.edit_tools(ui));
         if delete {
             self.cfg.views.remove(cur - 1);
             self.cfg.view = 0;
             self.finish_edit(true);
         } else if done || cancel {
             self.finish_edit(done);
+        }
+    }
+
+    /// Segunda linha do modo organizar: distribuir, desfazer, voltar ao original e PIN.
+    fn edit_tools(&mut self, ui: &mut egui::Ui) {
+        let view = self.cfg.view.checked_sub(1);
+        let original = self.original();
+        let Some(edit) = &self.edit else { return };
+        if let Some(i) = view {
+            let empty = self.cfg.views[i].items.is_empty();
+            let tip = if empty {
+                "Pôr todas as câmeras nesta visão, já arrumadas"
+            } else {
+                "Arrumar sozinho as câmeras desta visão, ocupando a tela toda"
+            };
+            if theme::button(ui, Icon::Grid, "Distribuir").on_hover_text(tip).clicked() {
+                let size = edit.area;
+                let v = &mut self.cfg.views[i];
+                if empty {
+                    for c in &self.cameras {
+                        v.add(&c.key);
+                    }
+                }
+                v.distribute(size.x, size.y);
+                self.clear_msg();
+            }
+        }
+        let can_undo = self.edit.as_ref().is_some_and(|e| !e.undo.is_empty());
+        let undo = ui.add_enabled_ui(can_undo, |ui| theme::button(ui, Icon::Undo, "Desfazer")).inner;
+        if undo.on_hover_text("Desfazer a última mudança (Ctrl+Z)").clicked() {
+            self.undo();
+        }
+        let tip = match view {
+            Some(_) => "Deixar as câmeras como estavam ao abrir Organizar",
+            None => "Voltar à ordem dos canais do NVR",
+        };
+        let changed = self.arrangement() != original;
+        let reset = ui.add_enabled(changed, egui::Button::new("Voltar ao original"));
+        if reset.on_hover_text(tip).clicked() {
+            self.arrange(&original);
+            self.clear_msg();
+        }
+        if view.is_some() {
+            let locked = self.lock().is_some();
+            let (label, tip) = if locked {
+                ("Trocar PIN", "Trocar ou tirar o PIN desta visão")
+            } else {
+                ("PIN", "Travar: só quem souber o PIN poderá organizar esta visão")
+            };
+            if theme::button(ui, Icon::Lock, label).on_hover_text(tip).clicked() {
+                self.ask_pin(Goal::Change { exists: locked });
+            }
+        }
+        if let Some(e) = &self.edit {
+            ui.colored_label(theme::DANGER, &e.msg);
+        }
+    }
+
+    fn clear_msg(&mut self) {
+        if let Some(e) = &mut self.edit {
+            e.msg.clear();
+        }
+    }
+
+    // ───────────── desfazer ─────────────
+
+    fn arrangement(&self) -> Arrangement {
+        Arrangement {
+            order: self.cameras.iter().map(|c| c.key.clone()).collect(),
+            grid: self.current_view().map(|v| (v.cols, v.rows, v.items.clone())),
+        }
+    }
+
+    fn arrange(&mut self, a: &Arrangement) {
+        self.restore_order(&a.order);
+        if let (Some((cols, rows, items)), Some(i)) = (&a.grid, self.cfg.view.checked_sub(1)) {
+            let v = &mut self.cfg.views[i];
+            (v.cols, v.rows, v.items) = (*cols, *rows, items.clone());
+        }
+    }
+
+    fn restore_order(&mut self, keys: &[String]) {
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(j) = self.cam_index(key) {
+                self.swap_cameras(i, j);
+            }
+        }
+    }
+
+    /// Numa visão, como ela estava ao abrir Organizar. Em "Todas", a ordem dos canais do NVR.
+    fn original(&self) -> Arrangement {
+        match &self.edit {
+            Some(e) if self.cfg.view > 0 => e.start.clone(),
+            _ => {
+                let mut cams: Vec<_> = self.cfg.cameras.iter().collect();
+                cams.sort_by_key(|c| (c.host.clone(), c.channel.unwrap_or(u32::MAX)));
+                Arrangement { order: cams.iter().map(|c| c.key()).collect(), grid: None }
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        let Some(last) = self.edit.as_mut().and_then(|e| e.undo.pop()) else { return };
+        self.arrange(&last);
+        if let Some(e) = &mut self.edit {
+            e.now = last;
+            e.msg.clear();
+        }
+    }
+
+    /// Guarda um passo do "Desfazer" quando a organização mudou e o mouse já foi solto.
+    fn record_step(&mut self, ctx: &egui::Context) {
+        if self.edit.is_none() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let now = self.arrangement();
+        if let Some(e) = self.edit.as_mut().filter(|e| e.now != now) {
+            e.undo.push(std::mem::replace(&mut e.now, now));
         }
     }
 
@@ -329,8 +520,10 @@ impl App {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let width = |s: &str| ui.painter().layout_no_wrap(s.into(), font.clone(), theme::TEXT).size().x + 34.0;
         let tabs: f32 = width("Todas") + self.cfg.views.iter().map(|v| width(&v.name)).sum::<f32>() + 50.0;
+        let locks = self.cfg.views.iter().filter(|v| v.pin.is_some()).count();
+        let tabs = tabs + locks as f32 * theme::LOCK_WIDTH;
         let mut pick = None;
-        if tabs + 770.0 > ui.available_width() {
+        if tabs + 890.0 > ui.available_width() {
             ui.horizontal_wrapped(|ui| pick = self.view_tabs(ui));
             ui.horizontal(|ui| self.view_tools(ui));
         } else {
@@ -350,8 +543,11 @@ impl App {
     fn view_tabs(&self, ui: &mut egui::Ui) -> Option<Option<usize>> {
         let mut pick = None;
         for i in 0..=self.cfg.views.len() {
-            let name = if i == 0 { "Todas" } else { &self.cfg.views[i - 1].name };
-            if theme::choice(ui, name, self.cfg.view == i).clicked() {
+            let (name, locked) = match i.checked_sub(1) {
+                Some(v) => (self.cfg.views[v].name.as_str(), self.cfg.views[v].pin.is_some()),
+                None => ("Todas", false),
+            };
+            if theme::tab(ui, name, self.cfg.view == i, locked).clicked() {
                 pick = Some(Some(i));
             }
         }
@@ -368,11 +564,17 @@ impl App {
                 self.set_fullscreen(ui.ctx(), true);
             }
             let edit = theme::button(ui, Icon::Grid, "Organizar").on_hover_text("Mudar as câmeras de lugar").clicked();
+            let tip = "Criar uma visão nova a partir desta, sem mexer nesta";
+            let copy = theme::button(ui, Icon::Copy, "Duplicar").on_hover_text(tip).clicked();
             if self.cfg.view == 0 {
                 ui.separator();
                 self.per_page_controls(ui);
             }
-            if edit {
+            if copy {
+                self.duplicate_view();
+            } else if edit && self.lock().is_some() {
+                self.ask_pin(Goal::Unlock);
+            } else if edit {
                 self.start_edit();
             }
         });
@@ -389,7 +591,7 @@ impl App {
             self.save();
             return;
         }
-        let width = 250.0;
+        let width = 232.0;
         let layout = egui::Layout::left_to_right(egui::Align::Center);
         let changed = ui
             .allocate_ui_with_layout(vec2(width, 32.0), layout, |ui| theme::stepper(ui, "Câmeras por tela", per, 1..=total))
@@ -439,7 +641,7 @@ impl App {
             self.zoom_ui(ctx);
             return;
         }
-        if !ctx.wants_keyboard_input() {
+        if self.pin.is_none() && !ctx.wants_keyboard_input() {
             let pages = self.pages();
             let key = |k| ctx.input(|i| i.key_pressed(k));
             if key(Key::ArrowRight) {
@@ -447,6 +649,10 @@ impl App {
             }
             if key(Key::ArrowLeft) {
                 self.page = (self.page + pages - 1) % pages;
+            }
+            let dragging = self.edit.as_ref().is_some_and(|e| e.drag.is_some());
+            if !dragging && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+                self.undo();
             }
             if key(Key::Escape) {
                 if self.edit.is_some() {
@@ -477,6 +683,9 @@ impl App {
         let mut action = None;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ctx, |ui| {
             let area = ui.available_rect_before_wrap();
+            if let Some(e) = &mut self.edit {
+                e.area = area.size();
+            }
             let slots = self.slots(area);
             for r in &slots.empty {
                 ui.painter().rect_filled(*r, 0.0, theme::CELL.gamma_multiply(if editing { 1.0 } else { 0.45 }));
@@ -501,6 +710,7 @@ impl App {
                 theme::tag(ui.painter(), Align2::CENTER_TOP, at, "Esc sai da tela cheia", 16.0);
             }
         });
+        self.pin_ui(ctx);
         let view = self.cfg.view.checked_sub(1);
         match (action, view) {
             (Some(TileAction::Open(i)), _) => self.open_zoom(ctx, i),
@@ -509,6 +719,7 @@ impl App {
             (Some(TileAction::Resize(i, n)), Some(v)) => self.cfg.views[v].resize(&self.cameras[i].key, n),
             _ => {}
         }
+        self.record_step(ctx);
     }
 
     fn tile(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect, editing: bool) -> Option<TileAction> {
