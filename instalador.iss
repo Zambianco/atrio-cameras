@@ -64,6 +64,9 @@ Type: files; Name: "{app}\gstreamer-1.0\*.dll"
 Type: dirifempty; Name: "{app}\gstreamer-1.0"
 Type: dirifempty; Name: "{app}"
 Type: files; Name: "{localappdata}\Cameras\gstreamer.bin"
+Type: files; Name: "{localappdata}\Cameras\registro.txt"
+Type: files; Name: "{localappdata}\Cameras\registro-anterior.txt"
+Type: files; Name: "{localappdata}\Cameras\atualizacao*.txt"
 Type: dirifempty; Name: "{localappdata}\Cameras"
 
 [Code]
@@ -80,5 +83,6 @@ begin
     DelTree(ExpandConstant('{userappdata}\Cameras'), True, True, True);
     { Senha do NVR no Gerenciador de Credenciais (ver config.rs). }
     Exec(ExpandConstant('{sys}\cmdkey.exe'), '/delete:nvr.CamerasHikvision', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec(ExpandConstant('{sys}\cmdkey.exe'), '/delete:admin2fa.CamerasHikvision', '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 end;

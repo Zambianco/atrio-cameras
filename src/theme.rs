@@ -5,7 +5,9 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 
-use crate::stream::{State, Stream};
+use std::sync::Arc;
+
+use crate::stream::{Frame, Stream};
 
 pub const BG: Color32 = Color32::from_rgb(13, 15, 18);
 pub const PANEL: Color32 = Color32::from_rgb(24, 27, 32);
@@ -81,6 +83,7 @@ pub enum Icon {
     Copy,
     Lock,
     Undo,
+    Photo,
 }
 
 pub fn icon(p: &egui::Painter, c: Pos2, size: f32, kind: Icon, color: Color32) {
@@ -141,6 +144,11 @@ pub fn icon(p: &egui::Painter, c: Pos2, size: f32, kind: Icon, color: Color32) {
             line(&[(-3.5, -8.0), (-8.0, -3.5), (-3.5, 1.0)]);
             line(&[(-8.0, -3.5), (3.0, -3.5), (6.5, -2.0), (8.0, 2.0), (6.5, 6.0), (3.0, 7.5), (-3.0, 7.5)]);
         }
+        Icon::Photo => {
+            p.rect_stroke(Rect::from_two_pos(at(-9.0, -5.0), at(9.0, 7.5)), 2.0 * u, st, StrokeKind::Middle);
+            p.circle_stroke(at(0.0, 1.2), 3.4 * u, st);
+            line(&[(-4.0, -5.0), (-2.5, -8.0), (2.5, -8.0), (4.0, -5.0)]);
+        }
         Icon::Lock => {
             p.rect_filled(Rect::from_two_pos(at(-7.0, -1.0), at(7.0, 9.0)), 1.5 * u, color);
             line(&[(-4.5, -1.0), (-4.5, -5.0), (-2.5, -8.0), (2.5, -8.0), (4.5, -5.0), (4.5, -1.0)]);
@@ -185,6 +193,11 @@ pub fn button(ui: &mut Ui, kind: Icon, text: &str) -> Response {
     icon(ui.painter(), pos2(rect.left() + 20.0, rect.center().y), 16.0, kind, TEXT);
     ui.painter().galley(pos2(rect.left() + 34.0, rect.center().y - g.size().y / 2.0), g, TEXT);
     r
+}
+
+/// Exemplo dentro de um campo vazio, apagado para não parecer já digitado.
+pub fn hint(text: &str) -> egui::RichText {
+    egui::RichText::new(text).color(Color32::from_gray(95))
 }
 
 /// Ação principal da tela.
@@ -256,14 +269,15 @@ pub fn badge(p: &egui::Painter, at: Pos2, number: usize, fill: Color32, color: C
 
 pub const FULL: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
-pub fn update_tex(ctx: &egui::Context, tex: &mut Option<TextureHandle>, stream: &Stream) {
-    if let Some(f) = stream.take_frame() {
-        let img = egui::ColorImage::from_rgba_premultiplied([f.w, f.h], &f.data);
-        match tex {
-            Some(t) => t.set(img, TextureOptions::LINEAR),
-            None => *tex = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
-        }
+/// Devolve o quadro, se chegou um novo (a foto é tirada dele).
+pub fn update_tex(ctx: &egui::Context, tex: &mut Option<TextureHandle>, stream: &Stream) -> Option<Arc<Frame>> {
+    let f = stream.take_frame()?;
+    let img = egui::ColorImage::from_rgba_premultiplied([f.w, f.h], &f.data);
+    match tex {
+        Some(t) => t.set(img, TextureOptions::LINEAR),
+        None => *tex = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
     }
+    Some(f)
 }
 
 /// Maior retângulo 16:9 dentro de `rect`.
@@ -277,16 +291,17 @@ pub fn fit(rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size)
 }
 
-/// Desenha o vídeo. Se não estiver chegando imagem, escurece a última e avisa.
-pub fn video(p: &egui::Painter, rect: Rect, tex: Option<&TextureHandle>, uv: Rect, state: State) {
+/// Desenha o vídeo. Se não estiver chegando imagem, escurece a última e diz por quê.
+pub fn video(p: &egui::Painter, rect: Rect, tex: Option<&TextureHandle>, uv: Rect, notice: Option<&str>) {
     p.rect_filled(rect, 0.0, CELL);
     let img = fit(rect);
     if let Some(t) = tex {
         p.image(t.id(), img, uv, Color32::WHITE);
     }
-    if state != State::Playing {
+    if let Some(text) = notice {
         p.rect_filled(if tex.is_some() { img } else { rect }, 0.0, Color32::from_black_alpha(130));
-        p.text(rect.center(), Align2::CENTER_CENTER, "Conectando...", FontId::proportional(15.0), TEXT);
+        let g = p.layout(text.into(), FontId::proportional(15.0), TEXT, rect.width() - 16.0);
+        p.galley(rect.center() - g.size() / 2.0, g, TEXT);
     }
 }
 

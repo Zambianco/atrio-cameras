@@ -4,14 +4,19 @@
 mod backup;
 mod config;
 mod diag;
+mod export;
+mod guard;
 mod isapi;
+mod jobs;
 mod layout;
 mod live;
+mod log;
 mod pin;
 mod playback;
 #[cfg(feature = "roteiro")]
 mod roteiro;
 mod setup;
+mod signature;
 mod stream;
 mod theme;
 mod update;
@@ -35,6 +40,8 @@ struct Zoom {
     index: usize,
     stream: Stream,
     tex: Option<TextureHandle>,
+    /// Imagem que está na tela, para a foto.
+    shot: Option<std::sync::Arc<stream::Frame>>,
     preview: Option<TextureHandle>,
     pan: PanZoom,
 }
@@ -59,6 +66,10 @@ struct App {
     fullscreen: bool,
     fullscreen_at: Option<Instant>,
     updater: update::Updater,
+    jobs: jobs::Jobs,
+    daily: backup::Daily,
+    /// Senha do administrador para entrar em Ajustes.
+    ask_admin: Option<pin::Prompt>,
     #[cfg(feature = "roteiro")]
     roteiro: roteiro::Roteiro,
 }
@@ -84,7 +95,10 @@ impl App {
             setup: None,
             fullscreen: false,
             fullscreen_at: None,
-            updater: update::Updater::new(&cc.egui_ctx),
+            updater: update::Updater::new(),
+            jobs: jobs::Jobs::new(),
+            daily: backup::Daily::new(),
+            ask_admin: None,
             #[cfg(feature = "roteiro")]
             roteiro: roteiro::Roteiro::load(),
         };
@@ -103,6 +117,8 @@ impl App {
         if cfg.view > cfg.views.len() {
             cfg.view = 0;
         }
+        // A senha pode ter sido corrigida: volta a tentar.
+        stream::forget_denied();
         self.cameras = cfg.cameras();
         let tile = |c: &Camera| Tile { sub: Stream::new(c.url_sub.clone(), ctx.clone()), tex: None };
         self.tiles = self.cameras.iter().map(tile).collect();
@@ -183,14 +199,57 @@ impl App {
                     self.open_recording(ctx, cam);
                 }
             }
-            Some(_) if self.setup.is_none() => {
-                self.zoom = None;
-                self.section = Section::Live;
-                self.playback.close();
-                self.setup = Some(Setup::new(&self.cfg));
-            }
+            Some(_) if self.setup.is_none() => match &self.cfg.admin {
+                Some(a) => self.ask_admin = Some(pin::Prompt::new(pin::Goal::Admin, "Ajustes", Some(a.clone()))),
+                None => self.open_setup(),
+            },
             _ => {}
         }
+    }
+
+    fn open_setup(&mut self) {
+        self.zoom = None;
+        self.section = Section::Live;
+        self.playback.close();
+        self.setup = Some(Setup::new(&self.cfg));
+    }
+
+    fn ask_admin_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.ask_admin else { return };
+        match p.ui(ctx) {
+            pin::Answer::Stay => {}
+            pin::Answer::Granted => {
+                self.ask_admin = None;
+                self.open_setup();
+            }
+            pin::Answer::Recovered => {
+                self.ask_admin = None;
+                self.open_setup();
+                if let Some(s) = &mut self.setup {
+                    s.new_password();
+                }
+            }
+            _ => self.ask_admin = None,
+        }
+        // As teclas são da janelinha, e não da câmera que está atrás dela.
+        ctx.input_mut(|i| {
+            for k in [Key::Escape, Key::ArrowLeft, Key::ArrowRight, Key::Space] {
+                i.consume_key(egui::Modifiers::NONE, k);
+            }
+        });
+    }
+
+    /// Avisa quando o backup diário parou de ser feito.
+    fn backup_alert(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.daily.alert(&self.cfg) else { return };
+        egui::TopBottomPanel::bottom("backup_bar").frame(theme::bar()).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(theme::DANGER, format!("{text} Avise o administrador."));
+                if ui.button("Fechar").clicked() {
+                    self.daily.dismiss();
+                }
+            });
+        });
     }
 }
 
@@ -200,15 +259,26 @@ impl eframe::App for App {
         self.roteiro.hook(ctx, raw);
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.jobs.shutdown();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
+        // Durante a organização, a configuração ainda pode ser cancelada.
+        if self.edit.is_none() {
+            self.daily.tick(ctx, &self.cfg);
+        }
         self.updater.ui(ctx);
+        self.backup_alert(ctx);
+        self.jobs.ui(ctx);
         // Durante a organização o menu some: só se sai por Concluir ou Cancelar.
         if !self.fullscreen && self.edit.is_none() && !self.cameras.is_empty() {
             self.sidebar(ctx);
         }
+        self.ask_admin_ui(ctx);
 
         self.page = self.page.min(self.pages() - 1);
         self.sync_streams();
@@ -221,10 +291,15 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(500));
 
         if let Some(s) = &mut self.setup {
-            match s.ui(ctx, &self.cfg) {
+            match s.ui(ctx, &self.cfg, &self.daily) {
                 Outcome::Save(cfg) => self.apply(ctx, cfg),
                 Outcome::Cancel => self.setup = None,
-                Outcome::Admin(sealed) => self.cfg.admin = Some(sealed),
+                Outcome::Changed(cfg) => {
+                    if cfg.backup_dir != self.cfg.backup_dir {
+                        self.daily.restart();
+                    }
+                    self.cfg = cfg;
+                }
                 Outcome::Restored(cfg) if cfg.password.is_empty() => {
                     // Outro PC ou outro NVR: falta digitar a senha.
                     self.apply(ctx, Config::empty());
@@ -240,7 +315,7 @@ impl eframe::App for App {
             Section::Live => self.live_ui(ctx),
             Section::Playback => {
                 self.playback.tick(ctx, &self.cameras);
-                if let Action::Live(cam) = self.playback.ui(ctx, &self.cameras) {
+                if let Action::Live(cam) = self.playback.ui(ctx, &self.cameras, &mut self.jobs) {
                     self.playback.close();
                     self.section = Section::Live;
                     self.open_zoom(ctx, cam);
@@ -275,6 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--teste") {
         return diag::run(&args);
     }
+    log::catch_panics();
     let viewport = egui::ViewportBuilder::default().with_title("Atrio-camera").with_inner_size([1600.0, 900.0]);
     let viewport = viewport.with_min_inner_size([960.0, 600.0]);
     #[cfg(feature = "roteiro")]

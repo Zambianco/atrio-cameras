@@ -2,8 +2,14 @@
 //! que fica no Windows). O arquivo é o próprio config.toml.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use eframe::egui::Context;
 
 use crate::config::Config;
+use crate::log;
 
 /// Quantas cópias automáticas ficam guardadas (uma por dia em que houve mudança).
 const KEEP: usize = 10;
@@ -59,6 +65,7 @@ fn read(path: &Path, current: &Config) -> Result<Config, String> {
     // A senha do NVR não vem no backup: vale a deste PC, se for o mesmo NVR e usuário.
     let same = cfg.host == current.host && cfg.user == current.user;
     cfg.password = if same { current.password.clone() } else { String::new() };
+    cfg.backup_dir = current.backup_dir.clone();
     Ok(cfg)
 }
 
@@ -69,6 +76,122 @@ fn dialog() -> rfd::FileDialog {
 /// Nos testes automáticos não há quem escolha o arquivo.
 fn test_path() -> Option<PathBuf> {
     std::env::var_os("BACKUP").filter(|_| cfg!(feature = "roteiro")).map(PathBuf::from)
+}
+
+// ───────────── backup diário em outra pasta ─────────────
+
+/// De quanto em quanto tempo confere se o backup de hoje já foi feito.
+const CHECK: Duration = Duration::from_secs(600);
+const WHEN: &str = "%Y-%m-%d %H:%M";
+
+/// Uma vez por dia, grava o backup na pasta escolhida e apaga o anterior.
+pub struct Daily {
+    next: Instant,
+    rx: Option<Receiver<Result<(), String>>>,
+    pub error: Option<String>,
+    /// Último backup feito, para avisar se parar de ser feito.
+    pub last: Option<NaiveDateTime>,
+    dismissed: Option<NaiveDate>,
+}
+
+/// Ao lado da configuração, e não dentro dela: muda todo dia.
+fn last_path() -> PathBuf {
+    Config::app_path().with_file_name("ultimo-backup.txt")
+}
+
+impl Daily {
+    pub fn new() -> Self {
+        let last = std::fs::read_to_string(last_path()).ok().and_then(|t| NaiveDateTime::parse_from_str(t.trim(), WHEN).ok());
+        Daily { next: Instant::now(), rx: None, error: None, last, dismissed: None }
+    }
+
+    /// A pasta mudou: faz agora e esquece o que houve com a anterior.
+    pub fn restart(&mut self) {
+        let _ = std::fs::remove_file(last_path());
+        *self = Daily::new();
+    }
+
+    pub fn tick(&mut self, ctx: &Context, cfg: &Config) {
+        if let Some(res) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.rx = None;
+            match res {
+                Ok(()) => {
+                    self.error = None;
+                    self.last = Some(Local::now().naive_local());
+                    let _ = std::fs::write(last_path(), Local::now().format(WHEN).to_string());
+                }
+                Err(e) => {
+                    if self.error.as_ref() != Some(&e) {
+                        log::write(&format!("backup diário: {e}"));
+                    }
+                    self.error = Some(e);
+                }
+            }
+        }
+        let Some(dir) = cfg.backup_dir.clone() else { return };
+        let done = self.last.is_some_and(|l| l.date() == Local::now().date_naive());
+        if done || self.rx.is_some() || Instant::now() < self.next || cfg.cameras.is_empty() {
+            return;
+        }
+        self.next = Instant::now() + CHECK;
+        // Pasta de rede pode demorar a responder: fora da interface.
+        let (tx, rx) = channel();
+        let (cfg, ctx) = (cfg.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(daily_copy(Path::new(&dir), &pc_name(), &cfg, Local::now().date_naive()));
+            ctx.request_repaint();
+        });
+        self.rx = Some(rx);
+    }
+
+    /// Aviso para quem usa o programa quando o backup está há mais de um dia e meio sem ser feito.
+    pub fn alert(&self, cfg: &Config) -> Option<String> {
+        let error = self.error.as_ref().filter(|_| cfg.backup_dir.is_some())?;
+        let now = Local::now().naive_local();
+        if self.dismissed == Some(now.date()) || self.last.is_some_and(|l| now - l < chrono::Duration::hours(36)) {
+            return None;
+        }
+        let since = self.last.map(|l| format!(" desde {}", l.format("%d/%m"))).unwrap_or_default();
+        Some(format!("O backup diário não está sendo feito{since}. {error}"))
+    }
+
+    /// Volta a avisar amanhã.
+    pub fn dismiss(&mut self) {
+        self.dismissed = Some(Local::now().date_naive());
+    }
+}
+
+/// Vários PCs podem usar a mesma pasta: cada um só mexe nos próprios arquivos.
+fn pc_name() -> String {
+    let n: String = std::env::var("COMPUTERNAME").unwrap_or_default().chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
+    if n.is_empty() { "PC".into() } else { n }
+}
+
+fn daily_copy(dir: &Path, pc: &str, cfg: &Config, today: NaiveDate) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("Não consegui abrir a pasta {}.", dir.display()));
+    }
+    let prefix = format!("atrio-camera-{pc}-");
+    let file = dir.join(format!("{prefix}{}.toml", today.format("%Y-%m-%d")));
+    cfg.write_to(&file)?;
+    // Só apaga o anterior depois de conferir que o novo abre.
+    let saved = file.to_str().and_then(|p| Config::load(p).ok());
+    if !saved.is_some_and(|c| c.cameras.len() == cfg.cameras.len() && c.views == cfg.views) {
+        return Err(format!("O arquivo {} não ficou bom.", file.display()));
+    }
+    for old in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| *p != file) {
+        let name = old.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let date = name.strip_prefix(&prefix).and_then(|n| n.strip_suffix(".toml"));
+        if date.is_some_and(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()) {
+            std::fs::remove_file(&old).map_err(|e| format!("Não consegui apagar o backup anterior: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn pick_dir() -> Option<String> {
+    let dir = test_path().or_else(|| rfd::FileDialog::new().pick_folder())?;
+    dir.to_str().map(String::from)
 }
 
 #[cfg(test)]
@@ -127,6 +250,23 @@ mod tests {
         assert_eq!(copies(&config).len(), KEEP);
         std::fs::write(&config, "estragado").unwrap();
         assert_eq!(newest(&config).unwrap().views, sample().views);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn backup_diario_troca_so_o_anterior_deste_pc() {
+        let d = temp("diario");
+        let day = |n| NaiveDate::from_ymd_opt(2026, 1, n).unwrap();
+        for other in ["atrio-camera-PORTARIA2-2026-01-01.toml", "atrio-camera-PORTARIA-notas.toml", "foto.png"] {
+            std::fs::write(d.join(other), "x").unwrap();
+        }
+        daily_copy(&d, "PORTARIA", &sample(), day(1)).unwrap();
+        daily_copy(&d, "PORTARIA", &sample(), day(2)).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        let expected = ["atrio-camera-PORTARIA-2026-01-02.toml", "atrio-camera-PORTARIA-notas.toml", "atrio-camera-PORTARIA2-2026-01-01.toml", "foto.png"];
+        assert_eq!(names, expected);
+        assert!(daily_copy(&d.join("nao-existe"), "PORTARIA", &sample(), day(3)).is_err());
         let _ = std::fs::remove_dir_all(d);
     }
 }

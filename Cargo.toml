@@ -1,6 +1,6 @@
 [package]
 name = "cameras"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -17,6 +17,9 @@ ring = "0.17"
 rfd = { version = "0.15", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 keyring = { version = "3", features = ["windows-native"] }
+png = "0.18"
+qrcode = { version = "0.14", default-features = false }
+dirs = "6"
 
 [profile.release]
 opt-level = 3

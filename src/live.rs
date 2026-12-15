@@ -152,7 +152,7 @@ impl App {
 
     fn save(&self) {
         if let Err(e) = self.cfg.save() {
-            eprintln!("Não consegui salvar a configuração: {e}");
+            crate::log::write(&format!("não consegui salvar a configuração: {e}"));
         }
     }
 
@@ -191,28 +191,23 @@ impl App {
     }
 
     fn ask_pin(&mut self, goal: Goal) {
-        self.pin = self.current_view().map(|v| Prompt::new(goal, &v.name));
+        self.pin = self.current_view().map(|v| Prompt::new(goal, &v.name, self.cfg.admin.clone()));
     }
 
     fn pin_ui(&mut self, ctx: &egui::Context) {
         let Some(p) = &mut self.pin else { return };
-        let goal = p.goal;
-        let new_pin = match p.ui(ctx, self.cfg.admin.is_some()) {
+        let new_pin = match p.ui(ctx) {
             Answer::Stay => return,
             Answer::Cancel => {
                 self.pin = None;
                 return;
             }
-            Answer::Typed(text) if goal == Goal::Unlock => {
-                if self.lock().is_none_or(|l| pin::opens(l, &text, self.cfg.admin.as_deref())) {
-                    self.pin = None;
-                    self.start_edit();
-                } else if let Some(p) = &mut self.pin {
-                    p.wrong();
-                }
+            Answer::Granted | Answer::Recovered => {
+                self.pin = None;
+                self.start_edit();
                 return;
             }
-            Answer::Typed(text) => Some(pin::seal(&text)),
+            Answer::NewPin(text) => Some(pin::seal(&text)),
             Answer::Remove => None,
         };
         self.pin = None;
@@ -581,10 +576,11 @@ impl App {
             }
             if copy {
                 self.duplicate_view();
-            } else if edit && self.lock().is_some() {
-                self.ask_pin(Goal::Unlock);
             } else if edit {
-                self.start_edit();
+                match self.lock().cloned() {
+                    Some(sealed) => self.ask_pin(Goal::Unlock(sealed)),
+                    None => self.start_edit(),
+                }
             }
         });
     }
@@ -754,7 +750,7 @@ impl App {
         let sense = if editing { Sense::click_and_drag() } else { Sense::click() };
         let r = ui.interact(rect, ui.id().with(("tile", &self.cameras[i].key)), sense);
         let p = ui.painter_at(rect);
-        theme::video(&p, rect, t.tex.as_ref(), theme::FULL, t.sub.state());
+        theme::video(&p, rect, t.tex.as_ref(), theme::FULL, t.sub.notice());
         // Embaixo: em cima fica o relógio que a própria câmera escreve na imagem.
         let b = theme::badge(&p, rect.left_bottom() + vec2(6.0, -6.0), number, theme::ACCENT, theme::ON_ACCENT);
         theme::tag(&p, Align2::LEFT_BOTTOM, b.right_bottom() + vec2(4.0, 0.0), &self.cameras[i].name, 13.0);
@@ -824,7 +820,7 @@ impl App {
         stream.start();
         // Enquanto a imagem grande não chega, mostra a última do mosaico.
         let preview = self.tiles[index].tex.clone();
-        self.zoom = Some(Zoom { index, stream, tex: None, preview, pan: PanZoom::default() });
+        self.zoom = Some(Zoom { index, stream, tex: None, shot: None, preview, pan: PanZoom::default() });
     }
 
     fn zoom_ui(&mut self, ctx: &egui::Context) {
@@ -839,7 +835,7 @@ impl App {
         let name = self.cameras[index].name.clone();
         let key = |k| ctx.input(|i| i.key_pressed(k));
         let mut close = key(Key::Escape);
-        let mut recording = false;
+        let (mut recording, mut photo) = (false, false);
         let mut step = if key(Key::ArrowRight) {
             1
         } else if key(Key::ArrowLeft) {
@@ -857,6 +853,9 @@ impl App {
                     ui.colored_label(theme::MUTED, format!("{} de {n}", here + 1));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         recording = theme::button(ui, Icon::History, "Ver gravação").clicked();
+                        if z.shot.is_some() {
+                            photo = theme::button(ui, Icon::Photo, "Foto").on_hover_text("Salvar esta imagem no PC").clicked();
+                        }
                         ui.add_space(8.0);
                         ui.colored_label(theme::MUTED, "A rodinha do mouse aproxima a imagem");
                     });
@@ -864,7 +863,9 @@ impl App {
             });
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ctx, |ui| {
-            theme::update_tex(ctx, &mut z.tex, &z.stream);
+            if let Some(f) = theme::update_tex(ctx, &mut z.tex, &z.stream) {
+                z.shot = Some(f);
+            }
             let rect = ui.available_rect_before_wrap();
             let r = ui.interact(rect, ui.id().with("zoom"), Sense::click_and_drag());
             z.pan.handle(ui, rect, &r);
@@ -877,7 +878,7 @@ impl App {
             }
             let tex = z.tex.as_ref().or(z.preview.as_ref());
             let p = ui.painter_at(rect);
-            theme::video(&p, rect, tex, z.pan.uv(), z.stream.state());
+            theme::video(&p, rect, tex, z.pan.uv(), z.stream.notice());
             z.pan.minimap(&p, rect, tex);
             if self.fullscreen {
                 theme::tag(&p, Align2::LEFT_TOP, rect.min + vec2(10.0, 10.0), &name, 15.0);
@@ -893,6 +894,9 @@ impl App {
                 }
             }
         });
+        if let (true, Some(f)) = (photo, &z.shot) {
+            self.jobs.photo(ctx, f.clone(), &name, chrono::Local::now().naive_local());
+        }
         if recording {
             self.open_recording(ctx, index);
         } else if close {

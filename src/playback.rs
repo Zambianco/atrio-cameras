@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
@@ -9,10 +10,13 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, 
 
 use crate::config::Camera;
 use crate::isapi;
-use crate::stream::{State, Stream};
+use crate::jobs::{self, Clip, Jobs};
+use crate::stream::{Frame, Stream};
 use crate::theme::{self, Icon, PanZoom};
 
 const DAY: f32 = 86_400.0;
+/// Maior trecho que dá para salvar de uma vez.
+const MAX_CLIP: f32 = 2.0 * 3600.0;
 const MONTHS: [&str; 12] = [
     "Janeiro",
     "Fevereiro",
@@ -60,6 +64,10 @@ pub struct Playback {
     paused: bool,
     speed: u32,
     tex: Option<TextureHandle>,
+    /// Imagem que está na tela, para a foto.
+    shot: Option<Arc<Frame>>,
+    /// Trecho marcado para salvar: início e fim.
+    mark: (Option<f32>, Option<f32>),
     zoom: PanZoom,
     segments: Segments,
     search: Search,
@@ -126,6 +134,8 @@ impl Playback {
             paused: false,
             speed: 1,
             tex: None,
+            shot: None,
+            mark: (None, None),
             zoom: PanZoom::default(),
             segments: vec![],
             search: Search::Loading,
@@ -153,15 +163,19 @@ impl Playback {
 
     pub fn close(&mut self) {
         self.stream = None;
-        self.tex = None;
+        (self.tex, self.shot) = (None, None);
         self.play_when_ready = false;
     }
 
     /// Troca câmera e/ou dia: busca os trechos gravados e toca assim que souber onde há gravação.
     fn load(&mut self, ctx: &egui::Context, cams: &[Camera], cam: usize, date: NaiveDate, pos: f32) {
         self.stream = None;
-        self.tex = None;
+        (self.tex, self.shot) = (None, None);
         self.zoom = PanZoom::default();
+        // O trecho marcado continua ao trocar de câmera, para salvar a mesma ocorrência de outro ângulo.
+        if date != self.date {
+            self.mark = (None, None);
+        }
         self.cam = cam;
         self.date = date;
         self.month = (date.year(), date.month());
@@ -226,7 +240,7 @@ impl Playback {
                 }
                 None => {
                     self.stream = None;
-                    self.tex = None;
+                    (self.tex, self.shot) = (None, None);
                     self.msg = "Esta câmera não tem gravação neste dia.".into();
                     return;
                 }
@@ -307,7 +321,9 @@ impl Playback {
         }
         let Some(s) = &mut self.stream else { return };
         s.tick();
-        theme::update_tex(ctx, &mut self.tex, s);
+        if let Some(f) = theme::update_tex(ctx, &mut self.tex, s) {
+            self.shot = Some(f);
+        }
         if let Some(e) = s.elapsed() {
             self.pos = (self.started + e).min(DAY - 1.0);
         }
@@ -334,7 +350,7 @@ impl Playback {
 
     // ───────────── interface ─────────────
 
-    pub fn ui(&mut self, ctx: &egui::Context, cams: &[Camera]) -> Action {
+    pub fn ui(&mut self, ctx: &egui::Context, cams: &[Camera], jobs: &mut Jobs) -> Action {
         let mut action = Action::None;
         if cams.is_empty() {
             return action;
@@ -383,12 +399,18 @@ impl Playback {
                     if theme::button(ui, Icon::Camera, "Ver ao vivo").clicked() {
                         action = Action::Live(self.cam);
                     }
+                    if let Some(f) = &self.shot {
+                        if theme::button(ui, Icon::Photo, "Foto").on_hover_text("Salvar esta imagem no PC").clicked() {
+                            jobs.photo(ctx, f.clone(), &cams[self.cam].name, jobs::at(self.date, self.pos));
+                        }
+                    }
                 });
             });
         });
 
         egui::TopBottomPanel::bottom("rec_bottom").frame(theme::bar()).show(ctx, |ui| {
             self.controls(ui, ctx, cams);
+            self.clip_bar(ui, ctx, &cams[self.cam], jobs);
             self.timeline(ui, ctx, cams);
         });
 
@@ -400,7 +422,7 @@ impl Playback {
                 self.zoom = PanZoom::default();
             }
             let p = ui.painter_at(rect);
-            theme::video(&p, rect, self.tex.as_ref(), self.zoom.uv(), State::Playing);
+            theme::video(&p, rect, self.tex.as_ref(), self.zoom.uv(), None);
             self.zoom.minimap(&p, rect, self.tex.as_ref());
 
             let waiting = self.search == Search::Loading || (self.stream.is_some() && self.tex.is_none());
@@ -547,7 +569,7 @@ impl Playback {
                 ui.separator();
                 ui.colored_label(theme::MUTED, "Ir para");
                 let hint = egui::TextEdit::singleline(&mut self.goto)
-                    .hint_text(egui::RichText::new("hh:mm").color(Color32::from_gray(95)))
+                    .hint_text(theme::hint("hh:mm"))
                     .desired_width(64.0)
                     .margin(egui::Margin::symmetric(8, 7));
                 let field = ui.add(hint);
@@ -581,6 +603,46 @@ impl Playback {
         });
     }
 
+    /// Marcar início e fim no horário que está na tela, e salvar em vídeo.
+    fn clip_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cam: &Camera, jobs: &mut Jobs) {
+        ui.horizontal_wrapped(|ui| {
+            let tip = "Para salvar um trecho em vídeo: ele começa no horário que está na tela";
+            if ui.button("Marcar início").on_hover_text(tip).clicked() {
+                let a = self.pos.floor();
+                self.mark = (Some(a), self.mark.1.filter(|b| *b > a));
+            }
+            let end = ui.add_enabled(self.mark.0.is_some_and(|a| self.pos > a), egui::Button::new("Marcar fim"));
+            let end = end.on_hover_text("O trecho termina no horário que está na tela");
+            if end.on_disabled_hover_text("Primeiro marque o início; depois vá até o horário do fim").clicked() {
+                self.mark.1 = Some(self.pos.ceil());
+            }
+            match self.mark {
+                (Some(a), Some(b)) => {
+                    let secs = (b - a) as u32;
+                    let size = if secs < 60 { format!("{secs} s") } else { format!("{} min {} s", secs / 60, secs % 60) };
+                    ui.label(format!("{} até {} ({size})", hms(a), hms(b)));
+                    if b - a > MAX_CLIP {
+                        ui.colored_label(theme::DANGER, "O máximo é 2 horas por vez.");
+                    } else if ui.add_enabled_ui(!jobs.busy(), |ui| theme::primary(ui, "Salvar vídeo")).inner.clicked() {
+                        // Sem a lista de trechos gravados, tenta o período inteiro.
+                        let known = self.search == Search::Ready;
+                        let parts = if known { jobs::recorded_parts(&self.segments, a, b) } else { vec![(a, b)] };
+                        if parts.is_empty() {
+                            jobs.fail("Esta câmera não tem gravação no trecho marcado.");
+                        } else {
+                            jobs.export(ctx, Clip { camera: cam.name.clone(), base: cam.playback_base.clone(), date: self.date, parts });
+                        }
+                    }
+                }
+                (Some(a), None) => drop(ui.label(format!("Começa às {}", hms(a)))),
+                _ => {}
+            }
+            if self.mark.0.is_some() && theme::icon_button(ui, Icon::Close, vec2(34.0, 32.0), "Desmarcar o trecho").clicked() {
+                self.mark = (None, None);
+            }
+        });
+    }
+
     fn timeline(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cams: &[Camera]) {
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click_and_drag());
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -607,6 +669,14 @@ impl Playback {
                     pos2(x_of(b).min(rect.right()), track.bottom()),
                 );
                 p.rect_filled(s, 0.0, theme::RECORDED.gamma_multiply(0.75));
+            }
+        }
+        if let Some(a) = self.mark.0 {
+            let (x1, x2) = (x_of(a), x_of(self.mark.1.unwrap_or(a)));
+            let m = Rect::from_min_max(pos2(x1, track.top()), pos2(x2.max(x1 + 2.0), track.bottom())).intersect(track);
+            if m.is_positive() {
+                p.rect_filled(m, 0.0, theme::ACCENT.gamma_multiply(0.45));
+                p.rect_stroke(m, 0.0, Stroke::new(2.0_f32, theme::ACCENT), egui::StrokeKind::Inside);
             }
         }
         match &self.search {

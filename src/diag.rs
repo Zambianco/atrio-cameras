@@ -33,6 +33,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if let Some(i) = args.iter().position(|a| a == "--exportar") {
+        // --exportar 2026-01-31T14:35:00 <segundos> <arquivo.mp4> [velocidade]
+        let at = NaiveDateTime::parse_from_str(&args[i + 1], "%Y-%m-%dT%H:%M:%S")?;
+        let speed = args.get(i + 4).and_then(|s| s.parse().ok()).unwrap_or(crate::export::SPEED);
+        let t0 = std::time::Instant::now();
+        let file = std::path::Path::new(&args[i + 3]);
+        let r = crate::export::clip(&cam.playback_base, at, args[i + 2].parse()?, speed, file, &Default::default(), &|_| {});
+        println!("{r:?} em {:.1}s", t0.elapsed().as_secs_f32());
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--gravado") {
         // Confere se o horário pedido bate com o relógio impresso na imagem: salva um quadro cru (RGBA).
         let at = NaiveDateTime::parse_from_str(&args[i + 1], "%Y-%m-%dT%H:%M:%S")?;

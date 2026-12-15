@@ -23,6 +23,9 @@ pub struct Config {
     /// Senha do administrador, que abre qualquer visão travada (ver pin.rs). Só o resumo dela.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<String>,
+    /// Pasta do backup diário (ver backup.rs). É deste PC: não é trazida por um backup restaurado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
     #[serde(default, rename = "view_layout")]
@@ -87,6 +90,8 @@ pub struct Camera {
 
 const KEYRING_SERVICE: &str = "CamerasHikvision";
 const KEYRING_USER: &str = "nvr";
+/// Segredo do código do celular. Fica fora do config.toml para não ir junto nos backups.
+const KEYRING_2FA: &str = "admin2fa";
 
 impl Config {
     pub fn empty() -> Config {
@@ -98,6 +103,7 @@ impl Config {
             per_page: 0,
             view: 0,
             admin: None,
+            backup_dir: None,
             cameras: Vec::new(),
             views: Vec::new(),
         }
@@ -160,6 +166,26 @@ impl Config {
             return None;
         }
         keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()?.get_password().ok()
+    }
+
+    pub fn load_2fa() -> Option<String> {
+        if cfg!(feature = "roteiro") {
+            return std::env::var("SEGREDO_2FA").ok();
+        }
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_2FA).ok()?.get_password().ok()
+    }
+
+    /// `None` desativa.
+    pub fn save_2fa(secret: Option<&str>) -> Result<(), String> {
+        if cfg!(feature = "roteiro") {
+            return Ok(());
+        }
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_2FA).map_err(|e| e.to_string())?;
+        match secret {
+            Some(s) => entry.set_password(s),
+            None => entry.delete_credential(),
+        }
+        .map_err(|e| format!("O Windows não guardou a mudança: {e}"))
     }
 
     /// Configuração salva pelo app (com a senha lida do Windows).

@@ -23,7 +23,7 @@ Copy-Item "$PSScriptRoot\target\release\cameras.exe" $out -Force
 
 # So os plugins que o programa usa.
 $plugins = 'coreelements', 'rtsp', 'rtp', 'rtpmanager', 'udp', 'tcp', 'videoparsersbad', 'd3d11',
-    'libav', 'videoconvertscale', 'app', 'videotestsrc'
+    'libav', 'videoconvertscale', 'app', 'videotestsrc', 'isomp4'
 $queue = New-Object System.Collections.Queue
 $queue.Enqueue("$out\cameras.exe")
 foreach ($p in $plugins) {
@@ -53,11 +53,17 @@ Get-ChildItem $out -Recurse -Filter *.toml | Remove-Item -Force
 
 $zip = "$PSScriptRoot\pacote\Cameras.zip"
 Compress-Archive -Path $out -DestinationPath $zip -Force
+$version = (Select-String -Path "$PSScriptRoot\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+# Sem a assinatura (Cameras.zip.sig, que vai junto na Release) os programas instalados recusam a versao.
+Push-Location $PSScriptRoot
+cargo run -q --release --example assinar -- $version $zip
+$ok = $LASTEXITCODE -eq 0
+Pop-Location
+if (-not $ok) { throw 'A assinatura falhou.' }
 # Instalador, para PCs que ainda nao tem o programa. A atualizacao automatica usa o zip.
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Nao encontrei o Inno Setup 6 (winget install JRSoftware.InnoSetup).' }
-$version = (Select-String -Path "$PSScriptRoot\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 & $iscc /Qp "/DVersao=$version" "$PSScriptRoot\instalador.iss"
 if ($LASTEXITCODE -ne 0) { throw 'O instalador falhou.' }
 

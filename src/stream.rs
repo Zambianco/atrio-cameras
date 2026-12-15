@@ -1,8 +1,12 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::log;
 
 pub struct Frame {
     pub w: usize,
@@ -12,7 +16,7 @@ pub struct Frame {
 
 #[derive(Default)]
 struct Shared {
-    frame: Option<Frame>,
+    frame: Option<Arc<Frame>>,
     last_frame: Option<Instant>,
     error: Option<String>,
     first_pts: Option<u64>,
@@ -21,11 +25,93 @@ struct Shared {
     receiving: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum State {
-    Stopped,
-    Connecting,
-    Playing,
+/// Por que a imagem não chega.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Problem {
+    Auth,
+    Unreachable,
+    NotFound,
+    Refused,
+    NoVideo,
+    Decode,
+}
+
+impl Problem {
+    pub fn text(self) -> &'static str {
+        match self {
+            Problem::Auth => "Usuário ou senha do NVR recusados",
+            Problem::Unreachable => "Sem conexão com o NVR",
+            Problem::NotFound => "O NVR não encontrou esta câmera",
+            Problem::Refused => "O NVR recusou o vídeo desta câmera",
+            Problem::NoVideo => "Câmera sem imagem",
+            Problem::Decode => "Não consegui abrir o vídeo desta câmera",
+        }
+    }
+
+    pub fn from_error(e: &gst::message::Error) -> Problem {
+        use gst::ResourceError as R;
+        if e.src().is_some_and(|s| !from_network(s)) {
+            return Problem::Decode;
+        }
+        match e.error().kind::<R>() {
+            Some(R::NotAuthorized) => Problem::Auth,
+            Some(R::NotFound) => Problem::NotFound,
+            Some(R::OpenRead | R::OpenWrite | R::OpenReadWrite | R::Write | R::Close) => Problem::Unreachable,
+            Some(_) => Problem::Refused,
+            None => Problem::NoVideo,
+        }
+    }
+}
+
+/// Com a senha errada, dezenas de câmeras tentando ao mesmo tempo fazem o NVR bloquear este PC. Então
+/// uma câmera experimenta primeiro, e as outras só entram depois que o NVR aceitar a senha.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gate {
+    Unknown,
+    Trying(Instant),
+    Open,
+    Denied(Instant),
+}
+
+const TRYING: Duration = Duration::from_secs(6);
+/// Depois de uma recusa, só uma tentativa a cada 5 minutos.
+const DENIED: Duration = Duration::from_secs(300);
+
+/// Por NVR e senha: a parte da URL entre "rtsp://" e a barra seguinte.
+static GATES: Mutex<Option<HashMap<String, Gate>>> = Mutex::new(None);
+
+fn with_gate<T>(url: &str, f: impl FnOnce(&mut Gate) -> T) -> T {
+    let key = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
+    f(GATES.lock().unwrap().get_or_insert_default().entry(key.into()).or_insert(Gate::Unknown))
+}
+
+/// A configuração mudou: a senha pode ter sido corrigida.
+pub fn forget_denied() {
+    *GATES.lock().unwrap() = None;
+}
+
+impl Gate {
+    /// `Err` = esperar; com o motivo, se a senha foi recusada.
+    fn enter(&mut self) -> Result<(), Option<Problem>> {
+        match *self {
+            Gate::Open => Ok(()),
+            Gate::Trying(t) if t.elapsed() < TRYING => Err(None),
+            Gate::Denied(t) if t.elapsed() < DENIED => Err(Some(Problem::Auth)),
+            _ => {
+                *self = Gate::Trying(Instant::now());
+                Ok(())
+            }
+        }
+    }
+
+    fn failed(&mut self, p: Problem) {
+        match p {
+            Problem::Auth => *self = Gate::Denied(Instant::now()),
+            // Pode voltar com outra senha: experimenta de novo com uma câmera só.
+            Problem::Unreachable if !matches!(self, Gate::Denied(_)) => *self = Gate::Unknown,
+            _ => {}
+        }
+    }
 }
 
 /// Um stream RTSP (um pipeline GStreamer) com reconexão automática.
@@ -46,6 +132,11 @@ pub struct Stream {
     play_headers: Option<(String, u32)>,
     /// Reprodução: já refez o pedido uma vez por falta de imagem.
     asked_again: bool,
+    /// Último motivo de falha; some quando a imagem volta.
+    problem: Option<Problem>,
+    problem_at: Instant,
+    /// É a câmera que está experimentando a senha (ver `Gate`).
+    trying: bool,
 }
 
 impl Stream {
@@ -63,6 +154,9 @@ impl Stream {
             size: Arc::new(Mutex::new((0, 0))),
             play_headers: None,
             asked_again: false,
+            problem: None,
+            problem_at: Instant::now(),
+            trying: false,
         }
     }
 
@@ -119,6 +213,13 @@ impl Stream {
     }
 
     fn teardown(&mut self) {
+        if std::mem::take(&mut self.trying) {
+            with_gate(&self.url, |g| {
+                if matches!(g, Gate::Trying(_)) {
+                    *g = Gate::Unknown;
+                }
+            });
+        }
         if let Some(p) = self.pipeline.take() {
             // Encerrar a conexão espera o NVR responder: fora da interface, para ela não engasgar.
             std::thread::spawn(move || {
@@ -133,17 +234,24 @@ impl Stream {
         // dada como travada antes de conseguir abrir, e a câmera nunca voltava.
         self.shared = Arc::default();
         self.started_at = Instant::now();
+        if self.live {
+            let gate = with_gate(&self.url, |g| g.enter().map(|_| matches!(g, Gate::Trying(_))));
+            match gate {
+                Ok(trying) => self.trying = trying,
+                Err(why) => {
+                    if let Some(p) = why {
+                        self.note(Some(p));
+                    }
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
         // Por TCP nada se perde nem chega fora de ordem, e o NVR já envia no ritmo certo (inclusive
         // em 2x/4x). Esperar por "perdas" só atrasava: os pacotes próprios da Hikvision contavam como falha.
         let built = (|| -> Result<(gst::Pipeline, gst_app::AppSink), gst::glib::BoolError> {
             let pipeline = gst::Pipeline::new();
-            let src = gst::ElementFactory::make("rtspsrc")
-                .property("location", &self.url)
-                .property_from_str("protocols", "tcp")
-                .property("latency", 0u32)
-                .property("drop-on-latency", false)
-                .property("timeout", 5_000_000u64)
-                .build()?;
+            let src = source(&self.url)?;
             let sink = gst_app::AppSink::builder()
                 .sync(false)
                 .max_buffers(2)
@@ -157,25 +265,22 @@ impl Stream {
         let (pipeline, sink) = match built {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("Não consegui montar o vídeo: {e}");
+                log::write(&format!("não consegui montar o vídeo: {e}"));
                 self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                 return;
             }
         };
         let src = pipeline.children().into_iter().find(|c| c.factory().is_some_and(|f| f.name() == "rtspsrc")).unwrap();
-        // Pede só o vídeo ao NVR (sem áudio nem metadados).
-        src.connect("select-stream", false, |args| {
-            let video = args
-                .get(2)
-                .and_then(|v| v.get::<gst::Caps>().ok())
-                .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("media").ok()))
-                .map_or(true, |m| m == "video");
-            Some(video.to_value())
-        });
         if let Some((range, speed)) = self.play_headers.clone() {
-            src.connect("before-send", false, move |args| {
-                fix_play_request(&args[1], &range, speed);
-                Some(true.to_value())
+            request_range(&src, range, speed);
+        }
+        if self.live {
+            // O NVR descreveu o vídeo: aceitou a senha. As outras câmeras podem entrar.
+            let (url, ctx) = (self.url.clone(), self.ctx.clone());
+            src.connect("on-sdp", false, move |_| {
+                with_gate(&url, |g| *g = Gate::Open);
+                ctx.request_repaint();
+                None
             });
         }
         // A cadeia é montada à mão conforme o codec: o decodebin se perde com os pacotes
@@ -186,16 +291,12 @@ impl Stream {
         let (weak_pipe, weak_sink) = (pipeline.downgrade(), sink.downgrade());
         src.connect_pad_added(move |_, pad| {
             let (Some(pipe), Some(sink)) = (weak_pipe.upgrade(), weak_sink.upgrade()) else { return };
-            let codec = pad
-                .current_caps()
-                .or_else(|| Some(pad.query_caps(None)))
-                .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("encoding-name").ok()))
-                .unwrap_or_default();
+            let codec = codec(pad);
             let busy = sink.static_pad("sink").map_or(true, |p| p.is_linked());
             let chain = if busy { None } else { decode_chain(&codec, hardware, *size.lock().unwrap()) };
             let desc = chain.clone().unwrap_or_else(|| "fakesink sync=false async=false".into());
             let Ok(bin) = gst::parse::bin_from_description(&desc, true) else {
-                eprintln!("Cadeia de vídeo inválida: {desc}");
+                log::write(&format!("cadeia de vídeo inválida: {desc}"));
                 return;
             };
             if pipe.add(&bin).is_err() {
@@ -228,7 +329,7 @@ impl Stream {
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                     if map.len() >= w * h * 4 {
                         let mut s = shared.lock().unwrap();
-                        s.frame = Some(Frame { w, h, data: map[..w * h * 4].to_vec() });
+                        s.frame = Some(Arc::new(Frame { w, h, data: map[..w * h * 4].to_vec() }));
                         s.last_frame = Some(Instant::now());
                         if let Some(t) = buf.pts() {
                             s.first_pts.get_or_insert(t.mseconds());
@@ -264,22 +365,20 @@ impl Stream {
             return;
         }
         let mut failed = false;
-        let mut decoder_failed = false;
+        let mut problem = Problem::NoVideo;
+        let mut detail = String::new();
         let mut reason: Option<String> = None;
         if let Some(p) = &self.pipeline {
             if let Some(bus) = p.bus() {
                 while let Some(msg) = bus.pop() {
                     match msg.view() {
                         gst::MessageView::Error(e) => {
-                            eprintln!(
-                                "[{}] erro: {} | origem: {} | detalhe: {}",
-                                self.safe_url(),
-                                e.error(),
-                                e.src().map(|s| s.path_string().to_string()).unwrap_or_default(),
-                                e.debug().map(|d| d.to_string()).unwrap_or_default()
-                            );
-                            decoder_failed |= e.src().is_some_and(|s| !from_network(s));
-                            reason = Some(e.error().to_string());
+                            // O primeiro erro é a causa; os outros vêm em consequência dele.
+                            if !failed {
+                                problem = Problem::from_error(e);
+                                detail = format!("{} | {}", e.error(), e.debug().unwrap_or_default());
+                                reason = Some(problem.text().into());
+                            }
                             failed = true;
                         }
                         gst::MessageView::Eos(_) => {
@@ -299,7 +398,7 @@ impl Stream {
         // Gravação costuma abrir em menos de 1 s. De vez em quando o NVR não manda nada: pede de novo.
         let waiting = !self.live && !failed && last.is_none() && self.pipeline.is_some();
         if waiting && !self.asked_again && self.started_at.elapsed() > Duration::from_secs(5) {
-            eprintln!("[{}] sem imagem em 5 s; pedindo de novo", self.safe_url());
+            log::write(&format!("{}: gravação sem imagem em 5 s; pedindo de novo", self.url));
             self.asked_again = true;
             self.launch();
             return;
@@ -308,21 +407,34 @@ impl Stream {
             Some(t) if self.live && t.elapsed() > Duration::from_secs(8) => failed = true,
             None if self.pipeline.is_some() && self.started_at.elapsed() > Duration::from_secs(15) => {
                 reason.get_or_insert("Sem imagem. Pode não haver gravação nesse horário.".into());
-                decoder_failed = receiving;
+                if !failed && receiving {
+                    problem = Problem::Decode;
+                }
                 failed = true
             }
             _ => {}
         }
-        if failed && last.is_none() && self.hardware && decoder_failed {
+        if failed && last.is_none() && self.hardware && problem == Problem::Decode {
             // O vídeo chegou e não virou imagem: pode ser a GPU. Tenta de novo pela CPU. Rede ou NVR
             // fora do ar não contam, senão todas as câmeras ficariam na CPU até reabrir o programa.
+            log::write(&format!("{}: a placa de vídeo falhou, usando o processador | {detail}", self.url));
             self.hardware = false;
             self.launch();
             return;
         }
+        if !failed && last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            self.note(None);
+        }
         if failed {
-            self.teardown();
             if self.live {
+                with_gate(&self.url, |g| g.failed(problem));
+            }
+            self.teardown();
+            if !detail.is_empty() && self.problem != Some(problem) {
+                log::write(&format!("{}: {detail}", self.url));
+            }
+            if self.live {
+                self.note(Some(problem));
                 self.shared.lock().unwrap().frame = None;
                 self.retry_at = Some(Instant::now() + Duration::from_secs(3));
             } else {
@@ -333,26 +445,32 @@ impl Stream {
         }
     }
 
-    pub fn state(&self) -> State {
-        if !self.wanted {
-            State::Stopped
-        } else if self.shared.lock().unwrap().last_frame.map_or(false, |t| t.elapsed() < Duration::from_secs(3)) {
-            State::Playing
-        } else {
-            State::Connecting
+    /// Guarda o motivo e registra só quando ele muda: são várias tentativas por minuto.
+    fn note(&mut self, p: Option<Problem>) {
+        if self.problem == p {
+            return;
         }
+        match p {
+            Some(p) => log::write(&format!("{}: {}", self.url, p.text())),
+            None => {
+                let secs = self.problem_at.elapsed().as_secs();
+                log::write(&format!("{}: a imagem voltou depois de {} min {} s", self.url, secs / 60, secs % 60));
+            }
+        }
+        if self.problem.is_none() {
+            self.problem_at = Instant::now();
+        }
+        self.problem = p;
     }
 
-    pub fn take_frame(&self) -> Option<Frame> {
+    /// O que escrever sobre o vídeo; `None` se a imagem está chegando.
+    pub fn notice(&self) -> Option<&'static str> {
+        let fresh = self.shared.lock().unwrap().last_frame.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        (!self.wanted || !fresh).then(|| self.problem.map_or("Conectando...", Problem::text))
+    }
+
+    pub fn take_frame(&self) -> Option<Arc<Frame>> {
         self.shared.lock().unwrap().frame.take()
-    }
-
-    fn safe_url(&self) -> String {
-        // Esconde usuário:senha dos logs.
-        match (self.url.find("://"), self.url.rfind('@')) {
-            (Some(i), Some(j)) if j > i => format!("{}***{}", &self.url[..i + 3], &self.url[j..]),
-            _ => self.url.clone(),
-        }
     }
 }
 
@@ -360,6 +478,81 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.teardown();
     }
+}
+
+/// Conexão com o NVR, só com o vídeo (sem áudio nem metadados).
+pub fn source(url: &str) -> Result<gst::Element, gst::glib::BoolError> {
+    let src = gst::ElementFactory::make("rtspsrc")
+        .property("location", url)
+        .property_from_str("protocols", "tcp")
+        .property("latency", 0u32)
+        .property("drop-on-latency", false)
+        .property("timeout", 5_000_000u64)
+        .property("tcp-timeout", 8_000_000u64)
+        .build()?;
+    // Tipo dos pacotes de vídeo, informado pelo NVR (-1 = ainda não se sabe).
+    let payload = Arc::new(AtomicI32::new(-1));
+    let found = payload.clone();
+    src.connect("select-stream", false, move |args| {
+        let caps = args.get(2).and_then(|v| v.get::<gst::Caps>().ok());
+        let st = caps.as_ref().and_then(|c| c.structure(0));
+        let video = st.and_then(|s| s.get::<String>("media").ok()).is_none_or(|m| m == "video");
+        if let (true, Some(pt)) = (video, st.and_then(|s| s.get::<i32>("payload").ok())) {
+            found.store(pt, Ordering::Relaxed);
+        }
+        Some(video.to_value())
+    });
+    src.connect("new-manager", false, move |args| {
+        let payload = payload.clone();
+        args[1].get::<gst::Element>().ok()?.connect("new-jitterbuffer", false, move |args| {
+            let pad = args[1].get::<gst::Element>().ok()?.static_pad("sink")?;
+            let (payload, seq) = (payload.clone(), Mutex::new(None));
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data else { return gst::PadProbeReturn::Ok };
+                let Ok(mut map) = buf.make_mut().map_writable() else { return gst::PadProbeReturn::Ok };
+                if renumber(&mut map, payload.load(Ordering::Relaxed), &mut seq.lock().unwrap()) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            });
+            None
+        });
+        None
+    });
+    Ok(src)
+}
+
+/// A Hikvision mistura no vídeo pacotes próprios, que o GStreamer descarta e depois conta como perdidos.
+/// Ele espera por cada um até a hora em que deveria chegar, e em 2x, 4x ou 8x essa hora demora: a
+/// imagem congelava. Por TCP nada se perde, então basta tirar esses pacotes (`false`) e numerar os
+/// outros em sequência.
+fn renumber(packet: &mut [u8], payload: i32, seq: &mut Option<u16>) -> bool {
+    if packet.len() < 12 || payload < 0 {
+        return true;
+    }
+    if (packet[1] & 0x7f) as i32 != payload {
+        return false;
+    }
+    let n = seq.map_or(u16::from_be_bytes([packet[2], packet[3]]), |s: u16| s.wrapping_add(1));
+    *seq = Some(n);
+    packet[2..4].copy_from_slice(&n.to_be_bytes());
+    true
+}
+
+/// Gravação: pede este trecho, nesta velocidade.
+pub fn request_range(src: &gst::Element, range: String, speed: u32) {
+    src.connect("before-send", false, move |args| {
+        fix_play_request(&args[1], &range, speed);
+        Some(true.to_value())
+    });
+}
+
+pub fn codec(pad: &gst::Pad) -> String {
+    pad.current_caps()
+        .or_else(|| Some(pad.query_caps(None)))
+        .and_then(|c| c.structure(0).and_then(|s| s.get::<String>("encoding-name").ok()))
+        .unwrap_or_default()
 }
 
 /// Um único acesso à GPU para todas as câmeras: um por câmera gastava muita memória.
@@ -487,6 +680,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(s.retry_at.is_some() && s.hardware);
+        assert_eq!(s.notice(), Some("Sem conexão com o NVR"));
+    }
+
+    #[test]
+    fn tira_os_pacotes_da_hikvision_sem_deixar_falha_na_numeracao() {
+        let packet = |pt: u8, seq: u16| {
+            let mut p = vec![0x80, pt | 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+            p[2..4].copy_from_slice(&seq.to_be_bytes());
+            p
+        };
+        let mut seq = None;
+        let mut out = vec![];
+        for (pt, n) in [(96, 65534), (112, 65535), (96, 0), (96, 1), (112, 2), (96, 3)] {
+            let mut p = packet(pt, n);
+            if renumber(&mut p, 96, &mut seq) {
+                assert_eq!(p[1], 96 | 0x80);
+                out.push(u16::from_be_bytes([p[2], p[3]]));
+            }
+        }
+        assert_eq!(out, [65534, 65535, 0, 1]);
+        assert!(renumber(&mut packet(112, 1), -1, &mut None), "sem saber o tipo, não mexe");
     }
 
     #[test]
@@ -498,5 +712,42 @@ mod tests {
         let decoder = gst::ElementFactory::make("queue").build().unwrap();
         assert!(from_network(rtsp.upcast_ref()) && from_network(inner.upcast_ref()));
         assert!(!from_network(decoder.upcast_ref()));
+    }
+    #[test]
+    fn senha_recusada_para_de_insistir() {
+        use std::io::{Read, Write};
+        gst::init().unwrap();
+        let nvr = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("rtsp://u:errada@{}", nvr.local_addr().unwrap());
+        // NVR de mentira: recusa toda senha.
+        std::thread::spawn(move || {
+            for mut c in nvr.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let (mut buf, mut text) = ([0u8; 4096], String::new());
+                    while let Ok(n @ 1..) = c.read(&mut buf) {
+                        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        while let Some(end) = text.find("\r\n\r\n") {
+                            let req: String = text.drain(..end + 4).collect();
+                            let seq = req.lines().find_map(|l| l.strip_prefix("CSeq: ")).unwrap_or("1").to_string();
+                            let auth = "WWW-Authenticate: Digest realm=\"nvr\", nonce=\"abc\"\r\n";
+                            let _ = write!(c, "RTSP/1.0 401 Unauthorized\r\nCSeq: {seq}\r\n{auth}\r\n");
+                        }
+                    }
+                });
+            }
+        });
+        let mut a = Stream::new(format!("{base}/1"), Default::default());
+        let mut b = Stream::new(format!("{base}/2"), Default::default());
+        a.start();
+        b.start();
+        assert!(a.pipeline.is_some() && b.pipeline.is_none(), "a segunda espera a primeira");
+        let t0 = Instant::now();
+        while b.problem.is_none() && t0.elapsed() < Duration::from_secs(10) {
+            a.tick();
+            b.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((a.problem, b.problem), (Some(Problem::Auth), Some(Problem::Auth)));
+        assert!(b.pipeline.is_none() && matches!(with_gate(&a.url, |g| *g), Gate::Denied(_)));
     }
 }
