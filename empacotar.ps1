@@ -53,5 +53,13 @@ Get-ChildItem $out -Recurse -Filter *.toml | Remove-Item -Force
 
 $zip = "$PSScriptRoot\pacote\Cameras.zip"
 Compress-Archive -Path $out -DestinationPath $zip -Force
+# Instalador, para PCs que ainda nao tem o programa. A atualizacao automatica usa o zip.
+$iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw 'Nao encontrei o Inno Setup 6 (winget install JRSoftware.InnoSetup).' }
+$version = (Select-String -Path "$PSScriptRoot\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+& $iscc /Qp "/DVersao=$version" "$PSScriptRoot\instalador.iss"
+if ($LASTEXITCODE -ne 0) { throw 'O instalador falhou.' }
+
 $mb = (Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 'Pronto: {0} ({1:N0} MB; zip com {2:N0} MB)' -f $out, $mb, ((Get-Item $zip).Length / 1MB)
