@@ -17,6 +17,8 @@ struct Shared {
     error: Option<String>,
     first_pts: Option<u64>,
     last_pts: Option<u64>,
+    /// Já chegou vídeo do NVR (mesmo que ainda não tenha virado imagem).
+    receiving: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +129,10 @@ impl Stream {
 
     fn launch(&mut self) {
         self.teardown();
+        // Cada conexão começa do zero. Com a hora do último quadro da conexão anterior, a nova seria
+        // dada como travada antes de conseguir abrir, e a câmera nunca voltava.
+        self.shared = Arc::default();
+        self.started_at = Instant::now();
         // Por TCP nada se perde nem chega fora de ordem, e o NVR já envia no ritmo certo (inclusive
         // em 2x/4x). Esperar por "perdas" só atrasava: os pacotes próprios da Hikvision contavam como falha.
         let built = (|| -> Result<(gst::Pipeline, gst_app::AppSink), gst::glib::BoolError> {
@@ -176,6 +182,7 @@ impl Stream {
         // próprios da Hikvision misturados no vídeo e derrubava a conexão ("not-linked").
         let hardware = self.hardware;
         let size = self.size.clone();
+        let arrived = self.shared.clone();
         let (weak_pipe, weak_sink) = (pipeline.downgrade(), sink.downgrade());
         src.connect_pad_added(move |_, pad| {
             let (Some(pipe), Some(sink)) = (weak_pipe.upgrade(), weak_sink.upgrade()) else { return };
@@ -196,6 +203,11 @@ impl Stream {
             }
             if chain.is_some() {
                 let _ = bin.link(&sink);
+                let arrived = arrived.clone();
+                pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
+                    arrived.lock().unwrap().receiving = true;
+                    gst::PadProbeReturn::Remove
+                });
             }
             let _ = bin.sync_state_with_parent();
             if let Some(target) = bin.static_pad("sink") {
@@ -237,8 +249,6 @@ impl Stream {
             return;
         }
         self.pipeline = Some(pipeline);
-        self.started_at = Instant::now();
-        self.shared.lock().unwrap().error = None;
     }
 
     /// Chamar a cada quadro da interface: trata erros, travamentos e reconexão.
@@ -254,6 +264,7 @@ impl Stream {
             return;
         }
         let mut failed = false;
+        let mut decoder_failed = false;
         let mut reason: Option<String> = None;
         if let Some(p) = &self.pipeline {
             if let Some(bus) = p.bus() {
@@ -267,6 +278,7 @@ impl Stream {
                                 e.src().map(|s| s.path_string().to_string()).unwrap_or_default(),
                                 e.debug().map(|d| d.to_string()).unwrap_or_default()
                             );
+                            decoder_failed |= e.src().is_some_and(|s| !from_network(s));
                             reason = Some(e.error().to_string());
                             failed = true;
                         }
@@ -280,7 +292,10 @@ impl Stream {
             }
         }
         // Travado: sem quadro novo há mais de 8s (ou nunca chegou nada em 15s).
-        let last = self.shared.lock().unwrap().last_frame;
+        let (last, receiving) = {
+            let s = self.shared.lock().unwrap();
+            (s.last_frame, s.receiving)
+        };
         // Gravação costuma abrir em menos de 1 s. De vez em quando o NVR não manda nada: pede de novo.
         let waiting = !self.live && !failed && last.is_none() && self.pipeline.is_some();
         if waiting && !self.asked_again && self.started_at.elapsed() > Duration::from_secs(5) {
@@ -293,12 +308,14 @@ impl Stream {
             Some(t) if self.live && t.elapsed() > Duration::from_secs(8) => failed = true,
             None if self.pipeline.is_some() && self.started_at.elapsed() > Duration::from_secs(15) => {
                 reason.get_or_insert("Sem imagem. Pode não haver gravação nesse horário.".into());
+                decoder_failed = receiving;
                 failed = true
             }
             _ => {}
         }
-        if failed && last.is_none() && self.hardware && reason.as_deref().is_some_and(|r| r != "Fim da gravação.") {
-            // Caiu antes da primeira imagem: pode ser a GPU. Tenta de novo pela CPU.
+        if failed && last.is_none() && self.hardware && decoder_failed {
+            // O vídeo chegou e não virou imagem: pode ser a GPU. Tenta de novo pela CPU. Rede ou NVR
+            // fora do ar não contam, senão todas as câmeras ficariam na CPU até reabrir o programa.
             self.hardware = false;
             self.launch();
             return;
@@ -370,6 +387,18 @@ fn gpu_context() -> Option<&'static gst::Context> {
     .as_ref()
 }
 
+/// O erro veio da conexão com o NVR, e não da decodificação.
+fn from_network(src: &gst::Object) -> bool {
+    let mut cur = Some(src.clone());
+    while let Some(o) = cur {
+        if o.downcast_ref::<gst::Element>().and_then(|e| e.factory()).is_some_and(|f| f.name() == "rtspsrc") {
+            return true;
+        }
+        cur = o.parent();
+    }
+    false
+}
+
 fn exists(name: &str) -> bool {
     gst::ElementFactory::find(name).is_some()
 }
@@ -423,5 +452,51 @@ fn fix_play_request(value: &gst::glib::Value, range: &str, speed: u32) {
             rtsp::gst_rtsp_message_remove_header_by_name(msg, scale.as_ptr(), -1);
             rtsp::gst_rtsp_message_add_header_by_name(msg, scale.as_ptr(), speed_text.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconecta_depois_de_travar() {
+        gst::init().unwrap();
+        // Aceita a conexão e nunca responde: fica "conectando", sem erro.
+        let nvr = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut s = Stream::new(format!("rtsp://{}/x", nvr.local_addr().unwrap()), Default::default());
+        s.start();
+        s.shared.lock().unwrap().last_frame = Instant::now().checked_sub(Duration::from_secs(20));
+        s.tick();
+        assert!(s.pipeline.is_none() && s.retry_at.is_some(), "sem quadro há 20 s: derruba e agenda");
+        s.retry_at = Some(Instant::now());
+        s.tick();
+        s.tick();
+        assert!(s.pipeline.is_some(), "a conexão nova precisa de tempo para abrir");
+    }
+
+    #[test]
+    fn rede_fora_nao_tira_da_gpu() {
+        gst::init().unwrap();
+        let mut s = Stream::new("rtsp://127.0.0.1:1/x".into(), Default::default());
+        s.hardware = true;
+        s.start();
+        let t0 = Instant::now();
+        while s.retry_at.is_none() && t0.elapsed() < Duration::from_secs(10) {
+            s.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(s.retry_at.is_some() && s.hardware);
+    }
+
+    #[test]
+    fn separa_erro_de_rede_de_erro_de_decodificacao() {
+        gst::init().unwrap();
+        let rtsp = gst::ElementFactory::make("rtspsrc").build().unwrap();
+        let inner = gst::ElementFactory::make("queue").build().unwrap();
+        rtsp.downcast_ref::<gst::Bin>().unwrap().add(&inner).unwrap();
+        let decoder = gst::ElementFactory::make("queue").build().unwrap();
+        assert!(from_network(rtsp.upcast_ref()) && from_network(inner.upcast_ref()));
+        assert!(!from_network(decoder.upcast_ref()));
     }
 }
