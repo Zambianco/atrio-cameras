@@ -1,6 +1,8 @@
 use crate::layout::ViewCfg;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::backup;
 
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Config {
@@ -18,6 +20,9 @@ pub struct Config {
     /// Última visão aberta (0 = "Todas"; 1 = primeira visão criada...).
     #[serde(default)]
     pub view: usize,
+    /// Senha do administrador, que abre qualquer visão travada (ver pin.rs). Só o resumo dela.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
     #[serde(default, rename = "view_layout")]
@@ -92,6 +97,7 @@ impl Config {
             password: String::new(),
             per_page: 0,
             view: 0,
+            admin: None,
             cameras: Vec::new(),
             views: Vec::new(),
         }
@@ -112,8 +118,34 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
+        backup::daily(&path);
+        self.write_to(&path)
+    }
+
+    /// Escreve ao lado e só depois troca: se a luz cair no meio, o arquivo antigo continua inteiro.
+    pub fn write_to(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let write = || {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| format!("Não consegui gravar {}: {e}", path.display()))
+    }
+
+    /// Configuração deste PC. Se o arquivo estiver estragado, usa a cópia automática mais nova.
+    fn load_app() -> Option<Config> {
+        let path = Self::app_path();
+        match Config::load(path.to_str()?) {
+            Ok(cfg) => Some(cfg),
+            Err(_) if path.exists() => backup::newest(&path),
+            Err(_) => None,
+        }
     }
 
     pub fn save_password(pass: &str) -> Result<(), String> {
@@ -132,7 +164,7 @@ impl Config {
 
     /// Configuração salva pelo app (com a senha lida do Windows).
     pub fn load_saved() -> Option<Config> {
-        let mut cfg = Config::load(Self::app_path().to_str()?).ok()?;
+        let mut cfg = Self::load_app()?;
         cfg.password = Self::load_password()?;
         if cfg.host.is_empty() || cfg.cameras.is_empty() {
             return None;
@@ -140,15 +172,9 @@ impl Config {
         Some(cfg)
     }
 
-    /// Configuração que só precisa da senha: a deste PC, ou a que veio junto na pasta do programa
-    /// (`config-inicial.toml`, posta por empacotar.ps1).
+    /// Configuração deste PC que só precisa da senha do NVR.
     pub fn load_without_password() -> Option<Config> {
-        let bundled = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("config-inicial.toml")));
-        [Some(Self::app_path()), bundled]
-            .into_iter()
-            .flatten()
-            .filter_map(|p| Config::load(p.to_str()?).ok())
-            .find(|c| !c.host.is_empty() && !c.cameras.is_empty())
+        Self::load_app().filter(|c| !c.host.is_empty() && !c.cameras.is_empty())
     }
 
     pub fn load(path: &str) -> Result<Config, String> {

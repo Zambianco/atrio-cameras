@@ -1,6 +1,7 @@
 // Sem janela preta de terminal atrás do programa.
 #![windows_subsystem = "windows"]
 
+mod backup;
 mod config;
 mod diag;
 mod isapi;
@@ -223,6 +224,14 @@ impl eframe::App for App {
             match s.ui(ctx, &self.cfg) {
                 Outcome::Save(cfg) => self.apply(ctx, cfg),
                 Outcome::Cancel => self.setup = None,
+                Outcome::Admin(sealed) => self.cfg.admin = Some(sealed),
+                Outcome::Restored(cfg) if cfg.password.is_empty() => {
+                    // Outro PC ou outro NVR: falta digitar a senha.
+                    self.apply(ctx, Config::empty());
+                    self.setup = Some(Setup::new(&cfg));
+                    self.cfg = cfg;
+                }
+                Outcome::Restored(cfg) => self.apply(ctx, cfg),
                 Outcome::Stay => {}
             }
             return;

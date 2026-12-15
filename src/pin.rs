@@ -1,6 +1,9 @@
 //! PIN que trava a organização de uma visão. Olhar é sempre livre; só mudar pede o PIN.
 
+use std::num::NonZeroU32;
+
 use eframe::egui::{self, Key, RichText};
+use ring::pbkdf2;
 
 use crate::theme;
 
@@ -15,10 +18,40 @@ pub fn seal(pin: &str) -> String {
     format!("{salt}:{sum}")
 }
 
-/// Abre com o PIN ou, para quem esqueceu, com a senha do NVR.
-pub fn opens(sealed: &str, typed: &str, master: &str) -> bool {
+/// Abre com o PIN ou, para quem esqueceu, com a senha do administrador. A senha do NVR não serve:
+/// os porteiros a conhecem.
+pub fn opens(sealed: &str, typed: &str, admin: Option<&str>) -> bool {
     let pin_ok = sealed.split_once(':').is_some_and(|(salt, sum)| digest(salt, typed) == sum);
-    pin_ok || (!master.is_empty() && typed == master)
+    pin_ok || admin.is_some_and(|a| is_admin(a, typed))
+}
+
+pub const ADMIN_MIN: usize = 6;
+const ROUNDS: NonZeroU32 = NonZeroU32::new(300_000).unwrap();
+
+/// Resumo lento (PBKDF2) da senha do administrador, "sal:resumo": ela pode ser usada em outros
+/// lugares, então não pode ser fácil de descobrir a partir do arquivo.
+pub fn seal_admin(pass: &str) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+        .map_err(|_| "O Windows não gerou um número aleatório.".to_string())?;
+    let mut sum = [0u8; 32];
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, pass.as_bytes(), &mut sum);
+    Ok(format!("{}:{}", to_hex(&salt), to_hex(&sum)))
+}
+
+pub fn is_admin(sealed: &str, typed: &str) -> bool {
+    let Some((salt, sum)) = sealed.split_once(':').and_then(|(a, b)| Some((from_hex(a)?, from_hex(b)?))) else {
+        return false;
+    };
+    pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, typed.as_bytes(), &sum).is_ok()
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
 }
 
 fn digest(salt: &str, pin: &str) -> String {
@@ -59,7 +92,8 @@ impl Prompt {
         self.focus = true;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) -> Answer {
+    /// `has_admin`: se já existe senha do administrador.
+    pub fn ui(&mut self, ctx: &egui::Context, has_admin: bool) -> Answer {
         let mut out = Answer::Stay;
         let unlock = self.goal == Goal::Unlock;
         let modal = egui::Modal::new(egui::Id::new("pin")).frame(egui::Frame::popup(&ctx.style()).inner_margin(18.0)).show(ctx, |ui| {
@@ -89,10 +123,10 @@ impl Prompt {
             if self.error {
                 ui.colored_label(theme::DANGER, "PIN errado. Tente de novo.");
             }
-            let note = if unlock {
-                "Esqueceu? A senha do NVR também abre."
-            } else {
-                "Passa a valer quando você clicar em Concluir."
+            let note = match (unlock, has_admin) {
+                (true, true) => "Esqueceu? Chame o administrador: a senha dele também abre.",
+                (true, false) => "Esqueceu? Fale com o administrador.",
+                _ => "Passa a valer quando você clicar em Concluir.",
             };
             ui.colored_label(theme::MUTED, note);
             let ready = if unlock { !self.text.is_empty() } else { self.text.len() == DIGITS };
@@ -125,11 +159,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn abre_com_o_pin_ou_com_a_senha_do_nvr() {
+    fn abre_com_o_pin_ou_com_a_senha_do_administrador() {
         let s = seal("1234");
-        assert!(!s.contains("1234:") && opens(&s, "1234", "segredo") && opens(&s, "segredo", "segredo"));
-        assert!(!opens(&s, "1235", "segredo") && !opens(&s, "", "segredo"));
-        assert!(!opens(&s, "", ""), "senha do NVR vazia não pode abrir");
-        assert!(!opens("estragado", "1234", ""));
+        let admin = seal_admin("segredo").unwrap();
+        assert!(!admin.contains("segredo"));
+        let a = Some(admin.as_str());
+        assert!(opens(&s, "1234", a) && opens(&s, "segredo", a) && opens(&s, "1234", None));
+        assert!(!opens(&s, "1235", a) && !opens(&s, "", a) && !opens(&s, "segredo", None));
+        assert!(!opens("estragado", "1234", None) && !is_admin("estragado", "x") && !is_admin("", ""));
     }
 }

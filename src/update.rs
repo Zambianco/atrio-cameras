@@ -188,7 +188,7 @@ try {
     Expand-Archive -Path $Zip -DestinationPath $tmp -Force
     $src = Join-Path $tmp 'Cameras'
     if (-not (Test-Path $src)) { $src = $tmp }
-    robocopy $src $Dest /E /XF config-inicial.toml /R:10 /W:1 | Out-Null
+    robocopy $src $Dest /E /R:10 /W:1 | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy falhou ($LASTEXITCODE)" }
 } catch {
     $_ | Out-File $log

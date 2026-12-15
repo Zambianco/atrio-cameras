@@ -188,14 +188,14 @@ impl App {
     fn pin_ui(&mut self, ctx: &egui::Context) {
         let Some(p) = &mut self.pin else { return };
         let goal = p.goal;
-        let new_pin = match p.ui(ctx) {
+        let new_pin = match p.ui(ctx, self.cfg.admin.is_some()) {
             Answer::Stay => return,
             Answer::Cancel => {
                 self.pin = None;
                 return;
             }
             Answer::Typed(text) if goal == Goal::Unlock => {
-                if self.lock().is_none_or(|l| pin::opens(l, &text, &self.cfg.password)) {
+                if self.lock().is_none_or(|l| pin::opens(l, &text, self.cfg.admin.as_deref())) {
                     self.pin = None;
                     self.start_edit();
                 } else if let Some(p) = &mut self.pin {

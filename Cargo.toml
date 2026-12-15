@@ -1,6 +1,6 @@
 [package]
 name = "cameras"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,8 @@ toml = "0.8"
 ureq = "2"
 serde_json = "1"
 md5 = "0.7"
+ring = "0.17"
+rfd = { version = "0.15", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 keyring = { version = "3", features = ["windows-native"] }
 

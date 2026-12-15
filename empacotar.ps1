@@ -47,12 +47,9 @@ while ($queue.Count) {
     }
 }
 
-# Nomes, ordem e visoes deste PC, para nao montar tudo de novo. A senha nao fica nesse arquivo.
-$cfg = "$env:APPDATA\Cameras\config.toml"
-if (Test-Path $cfg) {
-    if (Select-String -Path $cfg -Pattern '^\s*password' -Quiet) { throw 'Ha uma senha no config.toml; nao vou empacotar.' }
-    Copy-Item $cfg "$out\config-inicial.toml" -Force
-}
+# O pacote e publico: nenhuma configuracao (IP, usuario, cameras) vai junto. Para configurar um PC
+# novo, use "Restaurar backup" em Ajustes.
+Get-ChildItem $out -Recurse -Filter *.toml | Remove-Item -Force
 
 $zip = "$PSScriptRoot\pacote\Cameras.zip"
 Compress-Archive -Path $out -DestinationPath $zip -Force
