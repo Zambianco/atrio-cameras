@@ -242,6 +242,16 @@ pub fn tag(p: &egui::Painter, anchor: Align2, at: Pos2, text: &str, size: f32) -
     r
 }
 
+/// Número da posição na tela. `at` é o canto de baixo, à esquerda; tem a altura da etiqueta do nome.
+pub fn badge(p: &egui::Painter, at: Pos2, number: usize, fill: Color32, color: Color32) -> Rect {
+    let g = p.layout_no_wrap(number.to_string(), FontId::proportional(17.0), color);
+    let h = p.layout_no_wrap("0".into(), FontId::proportional(13.0), color).size().y + 8.0;
+    let r = Align2::LEFT_BOTTOM.anchor_size(at, vec2((g.size().x + 12.0).max(h), h));
+    p.rect_filled(r, 5.0, fill);
+    p.galley(r.center() - g.size() / 2.0, g, color);
+    r
+}
+
 // ───────────── vídeo ─────────────
 
 pub const FULL: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };

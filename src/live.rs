@@ -47,6 +47,15 @@ struct Slots {
     empty: Vec<Rect>,
 }
 
+impl Slots {
+    /// Número da posição na tela, em ordem de leitura (1 = canto de cima, à esquerda). É do lugar, não
+    /// da câmera: os espaços vazios também contam.
+    fn number(&self, r: Rect) -> usize {
+        let before = |o: &Rect| o.min.y < r.min.y || (o.min.y == r.min.y && o.min.x < r.min.x);
+        1 + self.cams.iter().map(|(_, o)| o).chain(&self.empty).filter(|o| before(o)).count()
+    }
+}
+
 enum TileAction {
     Open(usize),
     Recording(usize),
@@ -689,6 +698,11 @@ impl App {
             let slots = self.slots(area);
             for r in &slots.empty {
                 ui.painter().rect_filled(*r, 0.0, theme::CELL.gamma_multiply(if editing { 1.0 } else { 0.45 }));
+                // Em "Todas" não dá para pôr câmera no vazio, então ele não ganha número.
+                if self.cfg.view > 0 {
+                    let at = r.left_bottom() + vec2(6.0, -6.0);
+                    theme::badge(ui.painter(), at, slots.number(*r), theme::BUTTON, theme::MUTED);
+                }
                 if editing {
                     theme::icon(ui.painter(), r.center(), 18.0, Icon::Plus, theme::MUTED.gamma_multiply(0.5));
                 }
@@ -698,7 +712,7 @@ impl App {
                 ui.painter().text(area.center(), Align2::CENTER_CENTER, t, FontId::proportional(17.0), theme::TEXT);
             }
             for &(i, rect) in &slots.cams {
-                if let Some(a) = self.tile(ui, i, rect, editing) {
+                if let Some(a) = self.tile(ui, i, rect, slots.number(rect), editing) {
                     action = Some(a);
                 }
             }
@@ -722,7 +736,8 @@ impl App {
         self.record_step(ctx);
     }
 
-    fn tile(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect, editing: bool) -> Option<TileAction> {
+    /// `number` é a posição na tela, para combinar com o porteiro ("passe o pátio para a 3").
+    fn tile(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect, number: usize, editing: bool) -> Option<TileAction> {
         let mut action = None;
         let t = &mut self.tiles[i];
         theme::update_tex(ui.ctx(), &mut t.tex, &t.sub);
@@ -741,7 +756,8 @@ impl App {
         let p = ui.painter_at(rect);
         theme::video(&p, rect, t.tex.as_ref(), theme::FULL, t.sub.state());
         // Embaixo: em cima fica o relógio que a própria câmera escreve na imagem.
-        theme::tag(&p, Align2::LEFT_BOTTOM, rect.left_bottom() + vec2(6.0, -6.0), &self.cameras[i].name, 13.0);
+        let b = theme::badge(&p, rect.left_bottom() + vec2(6.0, -6.0), number, theme::ACCENT, theme::ON_ACCENT);
+        theme::tag(&p, Align2::LEFT_BOTTOM, b.right_bottom() + vec2(4.0, 0.0), &self.cameras[i].name, 13.0);
         let hovered = ui.rect_contains_pointer(rect);
         let outline = Stroke::new(2.0_f32, theme::ACCENT);
 
@@ -884,5 +900,19 @@ impl App {
         } else if step != 0 && n > 1 {
             self.open_zoom(ctx, order[(here + step) % n]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numero_da_posicao_conta_vazios_e_ampliadas() {
+        // Grade 3x2 com uma 2x2 no canto: 1 1 2 / 1 1 3.
+        let area = Rect::from_min_size(pos2(0.0, 47.0), vec2(1366.0, 700.0));
+        let cell = |x, y, size| cell_rect(area, 3, 2, x, y, size);
+        let s = Slots { cams: vec![(7, cell(2, 1, 1)), (4, cell(0, 0, 2))], empty: vec![cell(2, 0, 1)] };
+        assert_eq!([cell(0, 0, 2), cell(2, 0, 1), cell(2, 1, 1)].map(|r| s.number(r)), [1, 2, 3]);
     }
 }
