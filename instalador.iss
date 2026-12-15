@@ -22,6 +22,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
+SetupIconFile=icone\icone.ico
 UninstallDisplayIcon={app}\cameras.exe
 OutputDir=pacote
 OutputBaseFilename=Instalar-Atrio-camera

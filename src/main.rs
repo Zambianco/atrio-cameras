@@ -353,6 +353,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::catch_panics();
     let viewport = egui::ViewportBuilder::default().with_title("Atrio-camera").with_inner_size([1600.0, 900.0]);
     let viewport = viewport.with_min_inner_size([960.0, 600.0]);
+    // O do executável (build.rs) não chega à janela: sem isto aparece o ícone do egui.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icone/icone-256.png"))?;
+    let viewport = viewport.with_icon(icon);
     #[cfg(feature = "roteiro")]
     let viewport = match std::env::var("LARGURA").ok().and_then(|l| l.parse::<f32>().ok()) {
         Some(w) => viewport.with_inner_size([w, 720.0]),
