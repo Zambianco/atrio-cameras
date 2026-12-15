@@ -1,0 +1,25 @@
+[package]
+name = "cameras"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-rtsp-sys = "0.23"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+ureq = "2"
+serde_json = "1"
+md5 = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+keyring = { version = "3", features = ["windows-native"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[features]
+# Testes automáticos da interface (ver src/roteiro.rs). Não usar na versão final.
+roteiro = []

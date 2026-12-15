@@ -1,0 +1,29 @@
+# Modo avançado, normalmente desnecessário: a tela "Ajustes" do programa já faz tudo isto e guarda
+# a senha no Gerenciador de Credenciais do Windows, em vez de deixá-la num arquivo.
+#
+# Para usar, copie como "cameras.toml" na pasta de onde o programa é aberto. Enquanto esse arquivo
+# existir, ele é lido no lugar da configuração salva pelo programa.
+
+# Configuração padrão (NVR). Cada [[camera]] pode trocar host, port, user e password.
+host = "192.168.1.64"
+port = 554
+user = "admin"
+password = "troque-a-senha"
+
+# Câmeras por tela (0 = todas)
+per_page = 16
+
+# Canal = número da câmera no NVR. A ordem aqui é a ordem na tela.
+[[camera]]
+name = "Portão"
+channel = 1
+
+[[camera]]
+name = "Pátio"
+channel = 2
+
+# Câmera com IP próprio (fora do NVR):
+# [[camera]]
+# name = "Entrada"
+# host = "192.168.1.70"
+# channel = 1
