@@ -42,7 +42,7 @@ pub fn newest(config: &Path) -> Option<Config> {
 
 /// Pergunta onde salvar. `None` se a pessoa desistiu.
 pub fn export(cfg: &Config) -> Option<Result<String, String>> {
-    let name = format!("atrio-backup-{}.toml", chrono::Local::now().format("%Y-%m-%d"));
+    let name = format!("atrio-camera-backup-{}.toml", chrono::Local::now().format("%Y-%m-%d"));
     let path = test_path().or_else(|| dialog().set_file_name(name).save_file())?;
     Some(cfg.write_to(&path).map(|_| format!("Backup salvo em {}", path.display())))
 }
@@ -55,7 +55,7 @@ pub fn import(current: &Config) -> Option<Result<Config, String>> {
 
 fn read(path: &Path, current: &Config) -> Result<Config, String> {
     let cfg = path.to_str().and_then(|p| Config::load(p).ok()).filter(|c| !c.host.is_empty() && !c.cameras.is_empty());
-    let mut cfg = cfg.ok_or("Este arquivo não é um backup do Átrio, ou está estragado.")?;
+    let mut cfg = cfg.ok_or("Este arquivo não é um backup do Atrio-camera, ou está estragado.")?;
     // A senha do NVR não vem no backup: vale a deste PC, se for o mesmo NVR e usuário.
     let same = cfg.host == current.host && cfg.user == current.user;
     cfg.password = if same { current.password.clone() } else { String::new() };
@@ -63,7 +63,7 @@ fn read(path: &Path, current: &Config) -> Result<Config, String> {
 }
 
 fn dialog() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("Backup do Átrio", &["toml"])
+    rfd::FileDialog::new().add_filter("Backup do Atrio-camera", &["toml"])
 }
 
 /// Nos testes automáticos não há quem escolha o arquivo.

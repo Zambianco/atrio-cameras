@@ -2,7 +2,7 @@
 //! aceitar, baixa o zip, fecha o programa, troca os arquivos e abre de novo.
 //!
 //! Para publicar uma versão: aumente `version` no Cargo.toml, rode empacotar.ps1 e crie no GitHub uma
-//! Release com a tag `v<versão>` anexando pacote\Cameras.zip (usado aqui) e pacote\Instalar-Atrio.exe.
+//! Release com a tag `v<versão>` anexando pacote\Cameras.zip (usado aqui) e pacote\Instalar-Atrio-camera.exe.
 
 use std::io::Read;
 use std::sync::mpsc::{channel, Receiver};
