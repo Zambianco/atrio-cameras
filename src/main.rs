@@ -263,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--teste") {
         return diag::run(&args);
     }
-    let viewport = egui::ViewportBuilder::default().with_title("Câmeras").with_inner_size([1600.0, 900.0]);
+    let viewport = egui::ViewportBuilder::default().with_title("Átrio").with_inner_size([1600.0, 900.0]);
     let viewport = viewport.with_min_inner_size([960.0, 600.0]);
     #[cfg(feature = "roteiro")]
     let viewport = match std::env::var("LARGURA").ok().and_then(|l| l.parse::<f32>().ok()) {
@@ -273,5 +273,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Nos testes automáticos a janela não rouba o foco nem maximiza.
     let viewport = if cfg!(feature = "roteiro") { viewport.with_active(false) } else { viewport.with_maximized(true) };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Câmeras", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).map_err(|e| format!("{e}").into())
+    eframe::run_native("Átrio", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).map_err(|e| format!("{e}").into())
 }

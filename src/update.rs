@@ -13,7 +13,7 @@ use eframe::egui::{self, RichText};
 use crate::theme;
 
 /// "dono/repositório" no GitHub. Enquanto não for preenchido, o programa não procura atualizações.
-const REPO: &str = "Zambianco/visor-cameras";
+const REPO: &str = "Zambianco/atrio-cameras";
 
 pub struct Release {
     version: String,
